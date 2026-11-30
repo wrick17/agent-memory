@@ -2162,6 +2162,32 @@ describe("doctor and backfill (#18)", () => {
 		assert.equal(server.store("work").parts.size, 0);
 	});
 
+	it("staged backfill defers a session whose live hook queued its own trigger after the inventory, instead of counting it as staged", async () => {
+		const { env, repo, session } = stagedStores();
+		const { stage, lastStage, verifyStage } = await import("./backfill.mjs");
+		const server = fakeServer(), tools = { server, reader: server };
+		const race = session("race", repo, 30);
+		session("calm", repo, 20);
+		// Another device captured race into work, so the stage pins it there; ordinary routing for the repo says personal.
+		server.store("work").sessions.set("claude-code:race", null);
+		server.routeOf = () => ({ profile: "personal", routed_by: "rule:fake" });
+		// The race: race's live Stop hook writes its own trigger after the inventory, while the stage is resolving placement.
+		const read = server.captureSessions;
+		server.captureSessions = async (body) => {
+			if (body.range_ids[0].includes(":race:")) am.hook("claude-code", JSON.stringify({ session_id: "race", transcript_path: race, cwd: repo, hook_event_name: "Stop" }), { spawnRun: false });
+			return read(body);
+		};
+		const r = await stage({ env, maxSessions: 2, ...tools });
+		assert.deepEqual([r.action, r.queued, r.deferred, r.pick.sessions.map((x) => [x.session, x.pin])], ["queued", 1, ["claude-code:race"], [["race", "work"], ["calm", null]]]);
+		assert.equal(JSON.parse(fs.readFileSync(path.join(am.home(), "queue", "claude-code-race.json"), "utf8")).event, "Stop", "the hook's trigger is kept, not replaced");
+		assert.deepEqual([lastStage().manifest.sessions.map((x) => x.session), lastStage().deferred], [["calm"], ["claude-code:race"]]);
+		// The hook's trigger uploads by ordinary routing; the stage neither counts nor verifies that session as staged in work.
+		await am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		assert.ok(server.log.some((x) => x.session.id === "race" && x.profile === undefined) && !server.store("work").parts.size);
+		const v = await verifyStage(lastStage().manifest, tools);
+		assert.deepEqual([v.status, v.sessions.map((x) => x.session)], ["ok", ["calm"]]);
+	});
+
 	it("backfill sends nothing until a routing rule or a pin confirms the route, and keeps a hold through background sweeps", async () => {
 		const { env, repo, ws, session } = stagedStores();
 		const { stage, lastStage, inventory } = await import("./backfill.mjs");

@@ -241,14 +241,20 @@ export function selectStage(rows, { tier, maxSessions = STAGE_DEFAULTS.maxSessio
 	return null;
 }
 
-/** The newest stage: its manifest, and whether all its sessions were queued (the .queued marker). Null before the first stage. */
+/**
+ * The newest stage: its manifest, whether all its sessions were queued (the .queued marker), and the sessions deferred then (the
+ * marker's list), which are left out of the manifest's sessions here so they are never counted or verified as staged. A later
+ * stage picks them up. Null before the first stage.
+ */
 export function lastStage() {
 	let names = [];
 	try { names = fs.readdirSync(stageDir()).filter((f) => STAGE_FILE.test(f)); } catch { return null; }
 	const n = Math.max(0, ...names.map((f) => Number(STAGE_FILE.exec(f)[1])));
 	if (!n) return null;
-	const manifest = readJson(stageFile(n), null);
-	return { n, file: stageFile(n), manifest: manifest && Array.isArray(manifest.sessions) ? manifest : null, queued: fs.existsSync(stageFile(n, "queued")) };
+	const manifest = readJson(stageFile(n), null), queued = fs.existsSync(stageFile(n, "queued"));
+	const deferred = (queued && readJson(stageFile(n, "queued"), null)?.deferred) || [];
+	if (manifest && Array.isArray(manifest.sessions)) manifest.sessions = manifest.sessions.filter((x) => !deferred.includes(`${x.client}:${x.session}`));
+	return { n, file: stageFile(n), manifest: manifest && Array.isArray(manifest.sessions) ? manifest : null, queued, deferred };
 }
 
 /** Why the session gets no project link. */
@@ -356,15 +362,26 @@ export async function verifyStage(manifest, { workspaces = loadConfig().capture.
 /** Queues each session of a manifest; returns how many are queued now and which could not be. A session already queued counts. */
 function queueStage(manifest, now) {
 	let queued = 0;
-	const failed = [];
+	const failed = [], deferred = [];
 	for (const s of manifest.sessions) {
-		let ok = false;
-		try { ok = queueTrigger({ ...s, event: "backfill" }, { now }) || inQueue(s.client, s.session); } catch { /* counted as failed; a rerun finishes the stage */ }
+		let ok = false, other = false;
+		try {
+			ok = queueTrigger({ ...s, event: "backfill" }, { now });
+			if (!ok) {
+				// Only this stage's own trigger (a backfill one with the same pin, from a resumed run) counts as staged. Any other trigger,
+				// such as a live hook's written meanwhile, carries no pin and is not this stage's: the session is deferred, not counted.
+				const name = `${s.client}-${safeName(s.session)}.json`;
+				const t = readJson(path.join(home(), "queue", name), null) ?? readJson(path.join(home(), "claimed", name), null);
+				ok = t?.event === "backfill" && (t.profile ?? null) === (s.profile ?? null);
+				other = !ok && !!t;
+			}
+		} catch { /* counted as failed; a rerun finishes the stage */ }
 		if (ok) queued++;
+		else if (other) deferred.push(`${s.client}:${s.session}`);
 		else failed.push(s.session);
 	}
-	if (!failed.length) fs.writeFileSync(stageFile(manifest.stage, "queued"), `${new Date(now).toISOString()}\n`, { mode: 0o600 });
-	return { queued, failed };
+	if (!failed.length) fs.writeFileSync(stageFile(manifest.stage, "queued"), `${JSON.stringify({ at: new Date(now).toISOString(), deferred })}\n`, { mode: 0o600 });
+	return { queued, failed, deferred };
 }
 
 /**
@@ -384,8 +401,8 @@ export async function stage({ dryRun = false, acceptAnomalies = false, oversized
 	const workspaces = loadConfig().capture.workspaces, unresolved = [];
 	const last = lastStage();
 	if (!dryRun && last?.manifest && !last.queued) {
-		const { queued, failed } = queueStage(last.manifest, now);
-		return { action: failed.length ? "queue_failed" : "resumed", n: last.n, queued, failed, rows: [], last, verify: null, pick: null, unresolved };
+		const { queued, failed, deferred } = queueStage(last.manifest, now);
+		return { action: failed.length ? "queue_failed" : "resumed", n: last.n, queued, failed, deferred, rows: [], last, verify: null, pick: null, unresolved };
 	}
 	const verify = last ? await verifyStage(last.manifest, { workspaces, ...(dryRun ? {} : { server, reader }) }) : null;
 	if (!dryRun && verify?.status === "in_progress") return { action: "wait", rows: [], last, verify, pick: null, unresolved };
@@ -418,8 +435,8 @@ export async function stage({ dryRun = false, acceptAnomalies = false, oversized
 	const tmp = `${stageFile(n)}.${process.pid}.tmp`;
 	fs.writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
 	try { fs.linkSync(tmp, stageFile(n)); } finally { fs.rmSync(tmp, { force: true }); }
-	const { queued, failed } = queueStage(manifest, now);
-	return { action: failed.length ? "queue_failed" : "queued", n, queued, failed, rows, last, verify, pick, unresolved };
+	const { queued, failed, deferred } = queueStage(manifest, now);
+	return { action: failed.length ? "queue_failed" : "queued", n, queued, failed, deferred, rows, last, verify, pick, unresolved };
 }
 
 const MB = 1024 * 1024;
@@ -507,12 +524,13 @@ export async function main(argv, prog = "agent-memory backfill", { server: given
 		out("Dry run: nothing was written, queued or sent.\n");
 		return 0;
 	}
-	if (r.action === "resumed") { out(`Stage ${r.n}: finished queueing (${r.queued} sessions). Next: agent-memory run, then agent-memory backfill --verify.\n`); return 0; }
+	const later = r.deferred?.length ? `Deferred to a later stage (another trigger was already queued): ${r.deferred.join(", ")}.\n` : "";
+	if (r.action === "resumed") { out(`${later}Stage ${r.n}: finished queueing (${r.queued} sessions). Next: agent-memory run, then agent-memory backfill --verify.\n`); return 0; }
 	if (r.action === "queue_failed") { out(`Stage ${r.n}: could not queue ${r.failed.join(", ")}. Run --stage again to finish it.\n`); return 1; }
 	if (r.action === "wait") { out(`${formatVerify(r.last, r.verify)}Stage ${r.last.n} is still in progress; nothing queued. Run agent-memory run, then agent-memory backfill --verify.\n`); return 0; }
 	if (r.action === "blocked") { out(`${formatVerify(r.last, r.verify)}Stage ${r.last.n} has anomalies; nothing queued. Fix them, or run --stage --accept-anomalies to go on.\n`); return 1; }
 	if (r.action === "complete") { out(`${r.last ? formatVerify(r.last, r.verify) : ""}${formatPick(null, r.unresolved)}`); return 0; }
-	out(`${r.last ? formatVerify(r.last, r.verify) : ""}Stage ${r.n}: queued ${r.queued} of ${r.pick.sessions.length}.\n${formatPick(r.pick, r.unresolved)}`
+	out(`${r.last ? formatVerify(r.last, r.verify) : ""}Stage ${r.n}: queued ${r.queued} of ${r.pick.sessions.length}.\n${later}${formatPick(r.pick, r.unresolved)}`
 		+ `Manifest: ${stageFile(r.n)}\nNext: agent-memory run, then agent-memory backfill --verify.\n`);
 	return 0;
 }
