@@ -30,7 +30,8 @@ export type NodeRow = {
 	source_platform: string | null; updated_source_platform: string | null; attrs: string;
 };
 
-export interface WriteOutput { result: Record<string, unknown>; created: string[]; embedDue: boolean }
+/** `rows`: what the write's transaction counted against its budget (absent on a replay). */
+export interface WriteOutput { result: Record<string, unknown>; created: string[]; embedDue: boolean; rows?: number }
 
 export const CHUNK = 16_000;
 export const NOTE_MAX = 64_000;
@@ -655,6 +656,19 @@ function judgmentEdge(tx: Tx, e: EdgeInput, ends: () => [string, string]): { id:
 	return { id, action: prior ? "matched" : "created" };
 }
 
+/**
+ * #139: a journal written from a known GitHub repo relates_to that repo's active project node (capture's selection: exact-case key
+ * first, then the earliest), inside the write's own transaction, so the write's undo removes the link with it. It never creates the
+ * project and adds nothing when the link is already current.
+ */
+function linkJournal(tx: Tx, id: string, key: string): void {
+	if (readNode(tx.sql, id)?.kind !== "journal") return;
+	const project = tx.sql.exec<{ id: string; kind: string }>("SELECT id, kind FROM nodes WHERE key = ? COLLATE NOCASE AND status = 'active' ORDER BY key = ? DESC, rowid LIMIT 1", key, key).toArray()[0];
+	if (project?.kind !== "project" || tx.sql.exec("SELECT 1 FROM edges WHERE src = ? AND rel = 'relates_to' AND dst = ? AND dst_profile = '' AND ended_at IS NULL", id, project.id).toArray().length) return;
+	judgmentEdge(tx, { rel: "relates_to", reason: "Journal was written by an agent working in a checkout of this GitHub repository",
+		evidence: [{ kind: "node", ref: id, note: "the writing agent's repo remote" }] }, () => [id, project.id]);
+}
+
 /** A knowledge ref to a node of this profile: by this call's index, id, kind and key, or kind, scope and name. An unreadable node answers as absent. */
 function resolveRef(tx: Tx, r: KnowledgeRef, made: { id: string }[]): string {
 	if ("ref" in r) { const hit = made[r.ref]; if (!hit) throw Fail.of("validation", `ref ${r.ref} names no node in this call`, { reason: "bad_ref" }); return hit.id; }
@@ -826,19 +840,21 @@ function writeOnce(storage: DurableObjectStorage, who: Who, cmd: WriteCommand, c
 		if (cmd.op === "undo" || cmd.op === "restore") unmoved(sql, cmd.args.activity_id);
 		const seq = takeSeq(sql, "profile_meta");
 		const tx = new Tx(sql, seq.seq, new Date().toISOString(), ctx, requestId, guard);
-		tx.charge(seq.rows);
+		tx.charge(seq.rows + (ctx.budgetUsed ?? 0));
 		const refused = BACKGROUND.includes(ctx.actor) ? protectedTargets(sql, who, cmd, ctx) : [];
 		// Every write keeps what it changes, so the activity row holds its inverse; an undo is itself a write.
 		const before = cmd.op === "undo" || refused.length ? undefined : beforeImages(sql, cmd);
 		const flags = refused.map((n) => flagProtected(tx, n.id, n.why, cmd.op, ctx.actor));
 		const out: WriteOutput = flags.length ? { result: { action: "flagged", memory_id: refused[0]!.id, activity_id: flags.at(-1) }, created: [], embedDue: false }
 			: cmd.op === "undo" ? revert(tx, cmd.args) : cmd.op === "restore" ? restore(tx, cmd.args) : cmd.op === "owner" ? owner(tx, cmd.args) : cmd.op === "save" ? save(tx, who, cmd.args) : cmd.op === "append" ? append(tx, cmd.args) : cmd.op === "capture" ? capture(tx, cmd.args) : cmd.op === "knowledge" ? knowledge(tx, who, cmd.args) : cmd.op === "upload" ? upload(tx, who, cmd.args) : cmd.op === "fact" ? applyFacts(tx, who, cmd.args) : cmd.op === "fact_flag" ? applyFlag(tx, who, cmd.args) : candidate(tx, who, cmd.args);
+		if (ctx.project && who.profile !== "me" && (cmd.op === "save" || cmd.op === "append") && out.result.kind === "journal" && out.result.action !== "retired") linkJournal(tx, String(out.result.memory_id), ctx.project);
 		out.result = { ...out.result, profile: who.profile, routed_by: ctx.routedBy };
 		if (before) recordUndo(tx, before, { ...out, consumed: tx.consumed, commitReceipt: tx.commitReceipt });
 		if (requestId) {
 			tx.run("INSERT INTO requests (request_id, op, payload_hash, result, node_id, at, seq, commit_meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 				requestId, cmd.op, ctx.payloadHash, JSON.stringify(out.result), String(out.result.memory_id ?? out.result.capture_id ?? ""), tx.now, tx.seq, tx.commitReceipt ? JSON.stringify(tx.commitReceipt) : null);
 		}
+		out.rows = tx.rows;
 		return out;
 	});
 }
@@ -852,6 +868,9 @@ export function runWrite(storage: DurableObjectStorage, who: Who, cmd: WriteComm
 	}
 	for (;;) {
 		try { return writeOnce(storage, who, cmd, ctx); } catch (e) {
+			// #139: the journal's project link is optional. A failed attempt rolled back whole (edge, evidence and write together), so it
+			// runs once more without the link; a failure of the write itself fails that attempt the same way.
+			if (!(e instanceof Unfold) && ctx.project) { ctx = { ...ctx, project: undefined }; continue; }
 			if (!(e instanceof Unfold)) throw e;
 			unfoldStep(storage, e);
 		}

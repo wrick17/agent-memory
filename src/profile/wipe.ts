@@ -172,6 +172,10 @@ function purge(sql: SqlStorage, who: Who, w: OriginWipe): PurgeResult {
 					(SELECT 'e:' || json_extract(payload, '$.id') FROM archive WHERE source = 'edges' AND json_extract(payload, '$.src') = ?1)))
 				ORDER BY CASE source WHEN 'evidence' THEN 0 WHEN 'edges' THEN 1 ELSE 2 END LIMIT 30)`, [id, `n:${id}`]],
 			["DELETE FROM maintenance WHERE id IN (SELECT maintenance.id FROM maintenance, json_each(subjects) WHERE value = ? LIMIT 40)", [id]],
+			// #139 backfill receipts (store.ts RECEIPT) naming the purged node: ids and statuses only, but they go with it.
+			// shortcut: scans all link receipts per purged id; fine for tens of receipts, index node→receipt if link-projects becomes routine
+			[`DELETE FROM profile_meta WHERE key IN (SELECT key FROM profile_meta WHERE key >= 'link-receipt:' AND key < 'link-receipt;'
+				AND EXISTS (SELECT 1 FROM json_each(profile_meta.value, '$.nodes') n WHERE n.value = ?) LIMIT 40)`, [id]],
 			// v2: recall counts, and eval candidates whose expected ids or node evidence name the purged node (content-bearing).
 			["DELETE FROM recall_daily WHERE (node_id, day) IN (SELECT node_id, day FROM recall_daily WHERE node_id = ? LIMIT 100)", [id]],
 			[`DELETE FROM eval_candidates WHERE id IN (SELECT c.id FROM eval_candidates c WHERE EXISTS (SELECT 1 FROM json_each(c.expected_json) WHERE value = ?1)

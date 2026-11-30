@@ -16,7 +16,7 @@ import type { PartMeta, Parts, Payload, ProfileStore } from "./profile/store";
 import { matchRule, mayUse, normalizeRemote, readSet, routeWrite } from "./routing";
 import { DASHBOARD_HTML, DASHBOARD_JS } from "./dashboard";
 import { deviceV2, factRepoSchema, ownerV2 } from "./v2-api";
-import { factRoute, SESSION_REF } from "./profile/store";
+import { factRoute, SESSION_REF, sessionKey } from "./profile/store";
 import { readableApi } from "./readable";
 
 const json = (body: unknown, status = 200, headers: HeadersInit = {}) =>
@@ -77,6 +77,14 @@ const ingestSchema = z.object({
 		sha256: z.string().regex(/^[0-9a-f]{64}$/), body: z.string().max(16_384) }).strict()).max(64).default([]),
 	manifests: z.array(z.object({ range_id: rangeId, parts: z.array(z.object({ part_id: z.string().max(64), sha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict()).min(1).max(512) }).strict()).max(16).default([]),
 }).strict();
+// #139: the owner's backfill links already-captured sessions of one routed profile to one project, at most 25 per call, as one undoable activity.
+const linksSchema = z.object({
+	// generation pins a real batch to the profile generation its dry run named; any other generation refuses it with nothing written.
+	links: z.object({ run: z.string().regex(/^[A-Za-z0-9._-]{8,64}$/), project: z.string().max(200), generation: z.string().min(1).max(64).optional(),
+		// max_links: link at most this many in this call; the rest are reported deferred. Not part of the batch's identity.
+		sessions: z.array(ingestSchema.shape.session.pick({ client: true, id: true })).min(1).max(25), max_links: z.number().int().min(0).max(25).optional(), dry_run: z.boolean().optional() }).strict(),
+	repo: ingestSchema.shape.repo, profile: ingestSchema.shape.profile,
+}).strict();
 const stateSchema = z.object({ range_ids: z.array(rangeId).min(1).max(64), repo: ingestSchema.shape.repo, profile: ingestSchema.shape.profile }).strict();
 // Work uploads (section 10): a body naming commits, PR or Jira ticket snapshots, or a marker. Strict and bounded: full SHAs,
 // GitHub logins and Jira account ids (never a name or an email), titles and branch names of at most 280 characters, and no field
@@ -128,8 +136,9 @@ async function capture(request: Request, env: Env, path: "/v1/ingest" | "/v1/cap
 	const text = (request.headers.get("content-type") ?? "").includes("application/json") ? await request.text() : "", raw = parseBody(text);
 	if (path === "/v1/ingest" && raw && "refresh" in raw) return refreshPart(env, ctx.value, text, raw);
 	if (path === "/v1/ingest" && raw && "facts" in raw) return factsIngest(env, ctx.value, raw);
-	const work = path === "/v1/ingest" && !!raw && ("commits" in raw || "prs" in raw || "tickets" in raw || "marker" in raw);
-	const parsed = (path === "/v1/ingest" ? (work ? workSchema : ingestSchema) : stateSchema).safeParse(raw);
+	const links = path === "/v1/ingest" && !!raw && "links" in raw;
+	const work = path === "/v1/ingest" && !!raw && !links && ("commits" in raw || "prs" in raw || "tickets" in raw || "marker" in raw);
+	const parsed = (path === "/v1/ingest" ? (links ? linksSchema : work ? workSchema : ingestSchema) : stateSchema).safeParse(raw);
 	if (!parsed.success) return json({ error: { code: "validation", message: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ").slice(0, 500) } }, 400);
 	const input = parsed.data as z.infer<typeof stateSchema> & Partial<z.infer<typeof workSchema>>;
 	const route = routeWrite(ctx.value.caller, ctx.value.rules, ctx.value.known, { ...(input.profile ? { profile: input.profile } : {}), ...(input.repo ? { repo: input.repo } : {}) });
@@ -137,6 +146,13 @@ async function capture(request: Request, env: Env, path: "/v1/ingest" | "/v1/cap
 	if (route.value.profile === "me") return json({ error: { code: "forbidden", message: "captures never go to me" } }, 403);
 	const ref = ctx.value.profiles.find((p) => p.profile === route.value.profile)!;
 	if (work) return workUpload(env, ctx.value, ref, route.value.routedBy, input);
+	if (links) {
+		const l = (parsed.data as z.infer<typeof linksSchema>).links;
+		if (l.generation !== undefined && l.generation !== ref.generation) return json({ error: { code: "revision_conflict", message: "the profile is at another generation than this batch was planned for", details: { reason: "generation_changed" } } }, 409);
+		const r = await profileStub(env, ref).linkProjects(ref, { project: l.project, sources: l.sessions.map((s) => sessionKey(s)), platform: "capture",
+			routedBy: route.value.routedBy, run: l.run, ...(l.dry_run ? { dryRun: true } : {}), ...(l.max_links !== undefined ? { maxLinks: l.max_links } : {}) });
+		return r.ok ? json({ profile: route.value.profile, generation: ref.generation, routed_by: route.value.routedBy, ...r.value }) : json({ error: r.error }, 400);
+	}
 	const res = path === "/v1/ingest"
 		? await profileStub(env, ref).ingest(ref, { session: input.session!, digests: input.digests ?? [], manifests: input.manifests ?? [], ...placeArgs(input),
 			...(ctx.value.caller.deviceId ? { device_id: ctx.value.caller.deviceId } : {}) })
