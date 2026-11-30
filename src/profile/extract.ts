@@ -26,7 +26,22 @@ const JIRA = /(?<![\w-])(?!(?:UTF|ISO|SHA|CVE|RFC|UTC|GMT|AES|TLS|SSL|HTTP|PEP|I
 const LITERAL = /(?<![\w:])((?:session|person):[\w.-]+(?::[\w.-]+)*)/g;
 const HANDLE = /(?<![\w.@/])@([A-Za-z0-9][A-Za-z0-9-]{0,38})(?![\w/@-]|\.\w)/g;
 
-const canonicalKey = (key: string) => /^(github:|git:|person:github:)/.test(key) ? key.toLowerCase() : key;
+// The prefix matches in any case too, as capture lowercases the whole key (#138).
+const FOLDED = /^(github:|git:|person:github:)/i;
+const canonicalKey = (key: string) => FOLDED.test(key) ? key.toLowerCase() : key;
+/** The collation a key compares under: GitHub keys match case-insensitively, every other key exactly. */
+export const keyCollate = (key: string) => FOLDED.test(key) ? " COLLATE NOCASE" : "";
+
+/**
+ * The node an explicit key names, for record_knowledge upserts, its edge refs, their Undo images and graph reads (#138): the node
+ * under the exact key, in any status but moved, as callers always addressed it, whatever its kind or status, so each caller
+ * refuses it as it refuses any node; only when none exists, for a GitHub key, the earliest active node under another casing. An
+ * inactive node never answers under another casing, so a retired fixture is never rewritten or linked through it.
+ */
+export function keyedNode(sql: SqlStorage, key: string): { id: string; kind: string; status: string } | undefined {
+	return sql.exec<{ id: string; kind: string; status: string }>(`SELECT id, kind, status FROM nodes WHERE key = ?1${keyCollate(key)} AND (key = ?1 OR status = 'active')
+		AND status <> 'moved' ORDER BY key = ?1 DESC, rowid LIMIT 1`, key).toArray()[0];
+}
 
 const repoName = (r: string) => r.replace(/\.git$/, "").replace(/\.+$/, "");
 const commitKeys = (org: string, repo: string, sha: string) => {
@@ -101,7 +116,7 @@ export function linkIdentifiers(tx: TxLike, src: string, text: string): { linked
  */
 export function resolveMentions(tx: TxLike, id: string, key: string): { linked: number; left: boolean } {
 	const limit = MAX_ROWS - RESERVE_ROWS, start = tx.rows;
-	const collate = /^(github:|git:|person:github:)/.test(key) ? " COLLATE NOCASE" : "";
+	const collate = keyCollate(key);
 	// This resolution's own writes, from each statement's rowsWritten, so a counter that lags cannot let it pass the bound.
 	let own = 0, cost = ROWS_PER_MENTION, linked = 0;
 	const used = () => Math.max(tx.rows - start, own);

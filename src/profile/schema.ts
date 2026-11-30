@@ -397,4 +397,8 @@ export const PROFILE_MIGRATIONS: Migration[] = [[
 	...tombstoneTriggers("profile_meta", "guidance_injections", (r) => `json_array(${r}.session_ref, ${r}.memory_id)`),
 	...tombstoneTriggers("profile_meta", "guidance_sessions", (r) => `${r}.session_ref`),
 	...tombstoneTriggers("profile_meta", "correction_matches", (r) => `json_array(${r}.session_ref, ${r}.rule_id, ${r}.correction_index)`),
+], [
+	// v11 (#138): GitHub keys match case-insensitively; this index lets those lookups seek. It is not unique, so legacy nodes under
+	// several casings of one key stay valid.
+	"CREATE INDEX nodes_key_nocase ON nodes (key COLLATE NOCASE) WHERE key IS NOT NULL",
 ]];

@@ -80,7 +80,7 @@ describe("profile schema v3 and v4", () => {
 			// Put this profile back into its deployed v2 shape, with v2 data, then run the migrations again.
 			for (const name of ["recall_daily", "recall_totals", "eval_candidates", "fact_reports", "fact_report_facts", "fact_days", "guidance_injections", "guidance_sessions", "correction_matches"]) sql.exec("DROP TABLE " + name);
 			for (const name of ["count_receipt_seal", "count_receipt_delete", "count_activity_expiry"]) sql.exec("DROP TRIGGER " + name);
-			for (const name of ["count_dates", "count_person", "count_project", "count_pair_person", "count_pair_project"]) sql.exec("DROP INDEX " + name);
+			for (const name of ["nodes_key_nocase", "count_dates", "count_person", "count_project", "count_pair_person", "count_pair_project"]) sql.exec("DROP INDEX " + name);
 			for (const q of ["ALTER TABLE requests DROP COLUMN commit_meta", "ALTER TABLE edges DROP COLUMN commit_seal", "ALTER TABLE edges DROP COLUMN count_epoch", "ALTER TABLE edges DROP COLUMN count_key"]) sql.exec(q);
 			for (const q of ["DROP TRIGGER upload_receipts_gone", "DROP TRIGGER refresh_node_gone", "DROP TRIGGER refresh_archive_gone", "DROP TABLE upload_receipts", "DROP TABLE upload_revisions",
 				"DROP TABLE refresh_claims", "DROP TABLE refresh_refs", "DROP TABLE refresh_parts"]) sql.exec(q);
