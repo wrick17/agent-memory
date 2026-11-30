@@ -2275,6 +2275,8 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
 	if (cmd === "hook") {
 		// Fail-open from the first moment: the deadline is armed before stdin is read, and input over STDIN_MAX exits 0 with no output.
 		exitAt(processStart(), HOOK_MS + EXIT_MARGIN_MS);
+		// A client that closes its end early (EPIPE on stdout, a broken stdin) never crashes the hook: it exits 0, failing open.
+		for (const s of [process.stdin, process.stdout]) s.on("error", () => process.exit(0));
 		let input = "";
 		process.stdin.on("data", (d) => { input += d; if (input.length > STDIN_MAX) process.exit(0); }).on("end", () => {
 			let event = null;

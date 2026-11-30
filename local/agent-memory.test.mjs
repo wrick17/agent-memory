@@ -2862,6 +2862,8 @@ describe("learning hooks (#176 to #179)", () => {
 			let out = "";
 			child.stdout.on("data", (d) => { out += d; });
 			child.on("exit", (code) => resolve({ code, out, ms: Date.now() - at }));
+			// The hook stops reading at 1 MB and exits by design; the rest of this write then meets a closed pipe (EPIPE on Linux).
+			child.stdin.on("error", (e) => { if (e.code !== "EPIPE") throw e; });
 			write(child.stdin);
 		});
 		// stdin never ends: the deadline armed before reading still exits 0, within the hook's 1.5 s budget plus its margin.
