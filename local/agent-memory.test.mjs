@@ -492,6 +492,12 @@ describe("capture protocol", () => {
 		server.store("work").sessions.set("claude-code:landed", null);
 		server.complete = false;
 		assert.deepEqual((await prepareRefused(server, { reader: server, session: "landed" })).map((x) => [x.result, x.reason]), [["stopped", "placement_incomplete"]]);
+		// #186: another active profile makes complete false, but captures only land where the job token writes. A read token that
+		// reads all of those sees every placement; one missing a writable profile still stops. (A dry run: nothing is written.)
+		const whoami = (profiles) => async () => ({ kind: "device", profiles });
+		const asJob = { ...server, whoami: whoami(["work", "personal"]) };
+		assert.deepEqual((await refusedPlan({ session: "landed", routes: true, server: asJob, reader: { ...server, whoami: whoami(["personal"]) } })).map((x) => x.profile), ["stop: placement_incomplete"]);
+		assert.deepEqual((await refusedPlan({ session: "landed", routes: true, server: asJob, reader: { ...server, whoami: whoami(["personal", "work"]) } })).map((x) => x.profile), ["work"]);
 		server.complete = true;
 		assert.deepEqual((await prepareRefused(server, { reader: server, session: "landed" })).map((x) => [x.result, x.profile, x.evidence]), [["retried", "work", "placement"]]);
 		// Bytes changed inside the range (same length, prefix untouched): its span hash no longer matches. It is rejected, recorded,

@@ -765,6 +765,8 @@ export function readServer(config = loadConfig()) {
 		 * retry placement (backfill.mjs).
 		 */
 		captureSessions: async (body, { timeoutMs = 30_000 } = {}) => send(new URL("/v1/capture/sessions", config.server), { body, timeoutMs }),
+		/** GET /v1/whoami with the read token: { kind, device_id, scopes, profiles } (the profiles it may read; backfill.mjs). */
+		whoami: async () => send(new URL("/v1/whoami", config.server)),
 		/** POST /v1/brief: { repo: { remote, path }, repo_key, client, cwd } → { profile, routed_by, text, items } (facts-inject.mjs). */
 		brief: async (body, { timeoutMs = 30_000 } = {}) => send(new URL("/v1/brief", config.server), { body, timeoutMs }),
 	};

@@ -268,19 +268,31 @@ function untagged(cwd, place) {
 /** A refusal, a permanent error, or a missing read token: a reason. An outage: null (try again later). */
 const permanent = (e) => (e?.status === 403 || e?.status === 400 ? `http_${e.status}${refusal(e).detail ? `:${refusal(e).detail}` : ""}` : typeof e?.code === "string" ? e.code : null);
 
+// Per run (reader, then job server): whether the read token reads every profile the job token writes, or null when unknown.
+const coverage = new WeakMap();
+function readsWhatJobWrites(reader, server) {
+	if (!reader?.whoami || !server?.whoami) return Promise.resolve(null);
+	let byServer = coverage.get(reader);
+	if (!byServer) coverage.set(reader, byServer = new WeakMap());
+	if (!byServer.has(server)) byServer.set(server, Promise.all([reader.whoami(), server.whoami()]).then(([r, j]) =>
+		Array.isArray(r?.profiles) && Array.isArray(j?.profiles) && j.profiles.length ? j.profiles.every((p) => r.profiles.includes(p)) : null, () => null));
+	return byServer.get(server);
+}
+
 /**
  * Where a session already is, at session level: the profiles the read token sees holding it (POST /v1/capture/sessions, any of
  * its range ids), with the profiles pinned on its accepted ranges. More than one is ambiguous. The read must see every profile
- * captures can go to (complete), or it stops: an earlier placement that cannot be ruled out is never guessed past. Ranges accepted
+ * captures can go to (the server's complete, or every profile the job token writes per both /v1/whoami), or it stops: an earlier
+ * placement that cannot be ruled out is never guessed past. Ranges accepted
  * before pins were recorded must also be found somewhere.
  * @returns {Promise<{ place: string | null } | { stop: string }>}
  */
-export async function sessionPlacement(reader, client, session, st, anyId) {
+export async function sessionPlacement(reader, client, session, st, anyId, server) {
 	const accepted = Object.values(st?.ranges ?? {}).filter((r) => r && r.status !== "refused");
 	const pins = accepted.map((r) => r.profile).filter((p) => typeof p === "string");
 	const unpinned = accepted.length - pins.length;
 	// shortcut: a refused range proves nothing (its heuristic may have landed before the 403) and another device may have captured
-	// the session, so every placement needs the read token to see every profile; widen the evidence only if that proves too strict.
+	// the session, so every placement needs the read token to see every profile captures can reach; widen the evidence only if that proves too strict.
 	let seen;
 	try { seen = await reader.captureSessions({ range_ids: [anyId] }); } catch (e) {
 		const why = permanent(e);
@@ -290,7 +302,8 @@ export async function sessionPlacement(reader, client, session, st, anyId) {
 	const holders = Object.entries(seen?.profiles ?? {}).filter(([, v]) => v?.[`${client}:${session}`]?.held === true).map(([p]) => p);
 	const places = [...new Set([...holders, ...pins])].sort();
 	if (places.length > 1) return { stop: `placement_ambiguous:${places.join(",")}` };
-	if (seen?.complete !== true) return { stop: "placement_incomplete" };
+	// Captures land only where the job token writes, so a read covering those profiles sees every placement (#186).
+	if (seen?.complete !== true && await readsWhatJobWrites(reader, server) !== true) return { stop: "placement_incomplete" };
 	if (unpinned && !places.length) return { stop: "placement_unknown" };
 	return { place: places[0] ?? null };
 }
@@ -418,7 +431,7 @@ export async function stage({ dryRun = false, acceptAnomalies = false, oversized
 		for (const r of pick.sessions) {
 			if (r.placed) continue;
 			const st = readJson(statePath(r.client, r.session), null);
-			const p = await sessionPlacement(reader, r.client, r.session, st, Object.keys(st?.ranges ?? {})[0] ?? `${r.client}:${r.session}:00000000:0-1`);
+			const p = await sessionPlacement(reader, r.client, r.session, st, Object.keys(st?.ranges ?? {})[0] ?? `${r.client}:${r.session}:00000000:0-1`, server);
 			r.placed = true;
 			if (p.stop) { r.status = "unresolved"; unresolved.push({ client: r.client, session: r.session, reason: p.stop }); again = true; } else r.pin = p.place;
 		}
@@ -628,7 +641,7 @@ async function placement(server, reader, entry, c, profile) {
 	let route;
 	try { route = await read(c.ok, profile ? { profile } : { repo: c.repo }); } catch (e) { const f = failed(e); if (f) return f; throw e; }
 	if (!profile && !String(route.routed_by).startsWith("rule:")) return { stop: `not_rule_routed:${route.routed_by ?? "unknown"}` };
-	const where = await sessionPlacement(reader, entry.client, entry.session, st, c.ok[0]);
+	const where = await sessionPlacement(reader, entry.client, entry.session, st, c.ok[0], server);
 	if (where.stop) return where;
 	const named = [...new Set(entry.ids.map((id) => NAMED_PROFILE.exec(st.ranges[id].detail ?? "")?.[1]).filter(Boolean))];
 	let target, evidence;
