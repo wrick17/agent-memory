@@ -780,6 +780,9 @@ async function refreshPart(env: Env, ctx: AccountContext, text: string, raw: Rec
 	return r.ok ? json({ profile: ref.profile, routed_by: ref.routedBy, ...r.value }) : json({ error: r.error }, refreshCode(r.error.code));
 }
 
+/** Owner routes whose busy or unavailable failure is retryable: 409 and 503 rather than 400 (#193). */
+const RETRYABLE_OPS = new Set<AccountCommand["op"]>(["export", "wipeProfile", "beginRestore", "beginAccountRestore", "beginCorpusRestore", "beginPitr", "restoreStep", "openRestore", "abortRestore"]);
+
 export async function api(request: Request, env: Env, exec?: ExecutionContext): Promise<Response> {
 	const url = new URL(request.url);
 	const waitUntil = exec ? (p: Promise<unknown>) => exec.waitUntil(p) : undefined;
@@ -822,7 +825,11 @@ export async function api(request: Request, env: Env, exec?: ExecutionContext): 
 	if (v2) return v2;
 	const run = async (cmd: AccountCommand) => {
 		const r = await account.admin(cmd);
-		return r.ok ? json(r.value, cmd.op === "createDevice" ? 201 : 200) : json({ error: r.error }, r.error.code === "not_found" ? 404 : 400);
+		if (r.ok) return json(r.value, cmd.op === "createDevice" ? 201 : 200);
+		const code = r.error.code;
+		// Export, restore and wipe answer busy (the export lock, a running export) or unavailable (R2) as retryable statuses.
+		const retryable = RETRYABLE_OPS.has(cmd.op) && (code === "busy" || code === "unavailable");
+		return json({ error: r.error }, code === "not_found" ? 404 : retryable ? (code === "busy" ? 409 : 503) : 400);
 	};
 	// The owner's abandonment of a stranded daily claim: the same terminal path, with the expected day and generation.
 	const abandon = /^\/api\/profiles\/([a-z][a-z0-9-]{0,11})\/refresh\/([A-Za-z0-9._:-]{8,128})\/abandon$/.exec(url.pathname);

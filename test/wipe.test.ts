@@ -312,6 +312,22 @@ describe("profile wipe", () => {
 		// The other wipe tests here need an R2 without exports.
 		for (const o of (await env.BACKUPS.list({ prefix: "exports/" })).objects) await env.BACKUPS.delete(o.key);
 	});
+
+	it("an export a reset cut off is fenced and deleted by the next drain: its manifest can no longer land and its chunks go (#194)", async () => {
+		const r = await rig(), who = r.ref("personal"), id = "20260102T000000000Z-0000bbbb", prefix = `exports/profile-personal/${id}/`;
+		await r.profile(who, (s) => s.sql.exec("INSERT OR REPLACE INTO profile_meta (key, value) VALUES (?, 'profile-personal')", `export_live:${id}`));
+		await env.BACKUPS.put(`${prefix}00000.enc`, "chunk");
+		const stub = env.PROFILE.get(env.PROFILE.idFromName(`${who.userId}:${who.profile}:${who.generation}`)) as unknown as Pick<ProfileStore, "exportsSettled">;
+		expect(await stub.exportsSettled()).toMatchObject({ ok: true });
+		expect((await env.BACKUPS.list({ prefix })).objects.map((o) => o.key)).toEqual([`${prefix}manifest.enc`]);
+		expect((await env.BACKUPS.head(`${prefix}manifest.enc`))?.customMetadata).toEqual({ fence: "1" });
+		// The cut-off export's own manifest put, arriving late, is refused by the fence; the export never lists or reads as complete.
+		expect(await env.BACKUPS.put(`${prefix}manifest.enc`, "late", { onlyIf: { etagDoesNotMatch: "*" } })).toBeNull();
+		expect(await listExports(env, "profile-personal")).toEqual([]);
+		expect(await readManifest(env, "profile-personal", id, who.userId)).toMatchObject({ ok: false, error: { code: "not_found" } });
+		expect(await r.profile(who, (s) => s.sql.exec("SELECT 1 FROM profile_meta WHERE key LIKE 'export_live:%'").toArray())).toEqual([]);
+		for (const o of (await env.BACKUPS.list({ prefix: "exports/" })).objects) await env.BACKUPS.delete(o.key);
+	});
 });
 
 

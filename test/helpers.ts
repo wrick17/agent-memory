@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { env } from "cloudflare:workers";
 import type { Principal } from "../src/account/store";
+import { vi } from "vitest";
+import { DRAIN_MS } from "../src/backup";
 import type { Outcome } from "../src/domain/types";
 import type { ProfileStore } from "../src/profile/store";
 import { accountStub, callTool, type ToolContext } from "../src/mcp";
@@ -87,4 +89,13 @@ export function tempDir(prefix: string): string {
 	const root = path.resolve(os.tmpdir()), dir = fs.mkdtempSync(path.join(root, prefix));
 	if (path.dirname(path.resolve(dir)) !== root) throw new Error(`temp dir ${dir} is outside ${root}`);
 	return dir;
+}
+
+/**
+ * DRAIN_MS, the bound on the export lock and the wipe's drains, as a few real milliseconds; every other timer keeps its delay.
+ * Fake timers would fire it from the test's context, which a Durable Object's promise refuses. Undo with vi.restoreAllMocks().
+ */
+export function shortenDrain(): void {
+	const real = globalThis.setTimeout as unknown as (fn: () => void, ms?: number, ...rest: unknown[]) => number;
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number, ...rest: unknown[]) => real(fn, ms === DRAIN_MS ? 5 : ms, ...rest)) as unknown as typeof setTimeout);
 }

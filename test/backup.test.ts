@@ -13,7 +13,8 @@ import { accountStub, profileStub } from "../src/mcp";
 import type { ProfileStore } from "../src/profile/store";
 import { wipePorts, wipeProfile } from "../src/wipe";
 import worker from "../src/worker";
-import { call, contextFor, devicePrincipal, deviceToken, journal, OWNER, outcome } from "./helpers";
+import { call, contextFor, devicePrincipal, deviceToken, journal, OWNER, outcome, shortenDrain } from "./helpers";
+import { resetKeyCache } from "../src/auth";
 
 const admin = (cmd: Parameters<ReturnType<typeof accountStub>["admin"]>[0]) => accountStub(env, OWNER).admin(cmd);
 const value = async <T,>(p: Promise<{ ok: boolean; value?: unknown; error?: unknown }>) => {
@@ -515,6 +516,345 @@ describe("export and restore", () => {
 		// One checkpoint was taken, used by the rollback, and dropped at the end: none is left for the account's data to linger in.
 		expect((await env.BACKUPS.list({ prefix: "exports/account-checkpoint/" })).objects).toHaveLength(0);
 		expect(await admin({ op: "listProfiles" })).toMatchObject({ ok: true });
+	});
+
+	it("an export, restore or wipe waits at most DRAIN_MS for the account's export lock, then answers busy; a nightly export records it and retries from the alarm (#193)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Admission probe", type: "reference", description: "a", content: "admission body", profile: "personal" });
+		const acct = env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER));
+		// A wipe, restore or export run holding the lock past the bound. Its gate lives in the object and is released by a request to
+		// it: the alarm's export below waits on it after the alarm returns, and a test-side promise never reaches that wait.
+		type Held = { ctx: DurableObjectState; releaseGate?: () => void };
+		await runInDurableObject(acct, (instance) => { const self = instance as unknown as Held; void exclusive(self.ctx.storage, () => new Promise<void>((done) => { self.releaseGate = done; })); });
+		const release = () => runInDurableObject(acct, (instance) => { (instance as unknown as Held).releaseGate?.(); });
+		onTestFinished(async () => { vi.restoreAllMocks(); await release(); });
+		const before = await listExports(env, "profile-personal");
+		// The bound, shortened: fake timers would fire it from the test's context, which a Durable Object's promise refuses.
+		shortenDrain();
+		const busy = { ok: false, error: { code: "busy", details: { reason: "export_lock_busy" } } };
+		expect(await admin({ op: "export", profile: "personal" })).toMatchObject(busy);
+		expect(await admin({ op: "beginRestore", profile: "personal", export: "latest" })).toMatchObject(busy);
+		expect(await admin({ op: "wipeProfile", profile: "personal", typed: "personal" })).toMatchObject(busy);
+		expect(await admin({ op: "export", trigger: { scheduled_time: Date.parse("2026-12-01T03:17:00Z"), cron: "17 3 * * *" } })).toMatchObject(busy);
+		vi.restoreAllMocks();
+		// None of them ran: no export, no recovery, the profile still active.
+		expect(await listExports(env, "profile-personal")).toEqual(before);
+		const status = () => value<{ recovery: unknown; last_export: { trigger: Record<string, unknown>; stores: Record<string, { state: string }> } | null;
+			last_export_failed: { trigger: Record<string, unknown>; deferred?: { reason: string; retry_at: string } } | null }>(admin({ op: "restoreStatus" }));
+		const s = await status();
+		expect(s.recovery).toBeNull();
+		expect((await value<{ name: string; status: string }[]>(admin({ op: "listProfiles" }))).find((p) => p.name === "personal")).toMatchObject({ status: "active" });
+		// Only the nightly one is recorded and armed for a retry, so the cron run keeps its budget for the health sweep.
+		expect(s.last_export_failed).toMatchObject({ trigger: { kind: "scheduled", cron: "17 3 * * *" }, deferred: { reason: "export_lock_busy" } });
+		const retry = await accountSql((sql) => JSON.parse(sql.exec<{ value: string }>("SELECT value FROM account_meta WHERE key = 'export_retry'").one().value) as { at: number; trigger: unknown });
+		expect(retry.at).toBe(Date.parse(s.last_export_failed!.deferred!.retry_at));
+		expect(await runInDurableObject(acct, (_i, st) => st.storage.getAlarm())).toBeLessThanOrEqual(retry.at);
+		// The retry falls due while the lock is still held: the alarm starts it beside itself and returns, so a due transfer is never
+		// held behind a slow export (#193 review).
+		await accountSql((sql) => sql.exec("UPDATE account_meta SET value = ? WHERE key = 'export_retry'", JSON.stringify({ ...retry, at: Date.now() - 1 })));
+		expect(await runDurableObjectAlarm(acct)).toBe(true);
+		const pendingRetry = () => accountSql((sql) => sql.exec("SELECT 1 FROM account_meta WHERE key = 'export_retry'").toArray().length > 0);
+		expect(await pendingRetry()).toBe(true);
+		expect((await status()).last_export?.trigger).not.toMatchObject({ cron: "17 3 * * *" });
+		// The lock frees; that retry runs the nightly export, and the full run clears it.
+		await release();
+		for (let i = 0; i < 200 && (await pendingRetry()); i++) await admin({ op: "listExports" });
+		expect(await pendingRetry()).toBe(false);
+		expect((await status()).last_export).toMatchObject({ trigger: { kind: "scheduled", cron: "17 3 * * *" }, stores: { account: { state: "completed" } } });
+	});
+
+	it("an account restore and its rollback keep a queued nightly export retry (#193)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Retry probe", type: "reference", description: "r", content: "retry body", profile: "personal" });
+		const exported = await value<Record<string, { id: string }>>(admin({ op: "export" }));
+		const queued = JSON.stringify({ at: Date.now() + 3_600_000, trigger: { scheduled_time: Date.parse("2026-12-01T03:17:00Z"), cron: "17 3 * * *" } });
+		const retry = () => accountSql((sql) => sql.exec<{ value: string }>("SELECT value FROM account_meta WHERE key = 'export_retry'").toArray()[0]?.value);
+		await accountSql((sql) => sql.exec("INSERT OR REPLACE INTO account_meta (key, value) VALUES ('export_retry', ?)", queued));
+		onTestFinished(() => accountSql((sql) => { sql.exec("DELETE FROM account_meta WHERE key = 'export_retry'"); }));
+		await value(admin({ op: "beginAccountRestore", export: exported.account!.id }));
+		const recovery = async () => (await value<{ recovery: AccountRecovery | null }>(admin({ op: "restoreStatus" }))).recovery;
+		// Forward: the snapshot's clear and apply replace account_meta around the retry.
+		for (let i = 0; i < 40 && ["checkpoint", "applying"].includes((await recovery())?.state ?? ""); i++) await value(admin({ op: "restoreStep" }));
+		expect((await recovery())?.state).not.toMatch(/^(checkpoint|applying)$/);
+		expect(await retry()).toBe(queued);
+		// Back: the rollback applies the checkpoint the same way.
+		await value(admin({ op: "abortRestore" }));
+		for (let i = 0; i < 40 && (await recovery()); i++) await value(admin({ op: "restoreStep" }));
+		expect(await recovery()).toBeNull();
+		expect(await retry()).toBe(queued);
+	});
+
+	it("a corpus restore begun while a corpus export uploads stops that export first, so its publication cannot prune the chosen source (#194)", async () => {
+		await contextFor();
+		const name = `cq${crypto.randomUUID().slice(0, 6)}`, g1 = crypto.randomUUID().slice(0, 8), g2 = crypto.randomUUID().slice(0, 8);
+		await accountSql((sql) => {
+			const now = new Date().toISOString();
+			sql.exec("INSERT INTO profiles (name, object_name, generation, status, created_at, seq) VALUES (?, ?, ?, 'active', ?, 1)", name, `${OWNER}:${name}:${g1}`, g1, now);
+			sql.exec("INSERT INTO generations (id, profile, purpose, state, reserved_at, seq) VALUES (?, ?, 'live', 'active', ?, 1)", g1, name, now);
+		});
+		const corpus = (g: string) => env.CORPUS_STORE!.get(env.CORPUS_STORE!.idFromName(`${OWNER}:${name}:${g}`));
+		const bind = (g: string) => runInDurableObject(corpus(g), (_i, st) => { for (const [k, v] of [["user_id", OWNER], ["profile", name], ["generation", g]]) st.storage.sql.exec("INSERT INTO corpus_store_meta (key, value) VALUES (?, ?)", k, v); });
+		await bind(g1);
+		await runInDurableObject(corpus(g1), (_i, st) => { st.storage.sql.exec("INSERT INTO repos (rowid, full_name, owner, name, archived, private, commit_count, ref_count, empty) VALUES (7, 'org/alpha', 'org', 'alpha', 0, 1, 1, 1, 0)"); });
+		const exportCorpus = async () => settled(name, g1, (await value<Record<string, { id: string }>>(admin({ op: "export", profile: name, corpus: true })))[`corpus-${name}`]!.id);
+		const oldest = await exportCorpus();
+		await exportCorpus();
+		// The profile moves to a fresh, empty generation, whose own weekly export then runs: its retention would drop `oldest`.
+		await accountSql((sql) => {
+			sql.exec("UPDATE profiles SET generation = ?, object_name = ? WHERE name = ?", g2, `${OWNER}:${name}:${g2}`, name);
+			sql.exec("INSERT INTO generations (id, profile, purpose, state, reserved_at, seq) VALUES (?, ?, 'restore', 'active', ?, 1)", g2, name, new Date().toISOString());
+			sql.exec("UPDATE generations SET state = 'retired' WHERE id = ?", g1);
+		});
+		await bind(g2);
+		let pending = false, release!: () => void, original: Env | undefined;
+		const gate = new Promise<void>((done) => { release = done; });
+		await runInDurableObject(corpus(g2), (instance) => {
+			const self = instance as unknown as { env: Env }, real = self.env.BACKUPS;
+			original = self.env;
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array, o?: R2PutOptions) => { if (!pending) { pending = true; await gate; } return real.put(k, v, o); } } } as unknown as Env;
+		});
+		onTestFinished(async () => { release(); await runInDurableObject(corpus(g2), (instance) => { (instance as unknown as { env: Env }).env = original!; }); });
+		await value(admin({ op: "export", profile: name, corpus: true }));
+		const stepping = runDurableObjectAlarm(corpus(g2));
+		for (let i = 0; i < 50 && !pending; i++) await admin({ op: "listExports" });
+		expect(pending).toBe(true);
+		let begun = false;
+		const restoring = admin({ op: "beginCorpusRestore", profile: name, export: oldest });
+		void restoring.then(() => { begun = true; });
+		// Round trips, no sleeps: an unstopped begin would have opened the recovery by now, while the export can still publish.
+		for (let i = 0; i < 20; i++) await admin({ op: "listExports" });
+		expect(begun).toBe(false);
+		release();
+		await stepping;
+		expect(await restoring).toMatchObject({ ok: true, value: { kind: "corpus", export: oldest, to: g2 } });
+		expect(await listExports(env, `corpus-${name}`)).toContain(oldest);
+		expect(await value(corpusRestored())).toMatchObject({ state: "ready" });
+		expect(await value(admin({ op: "openRestore" }))).toMatchObject({ state: "opened" });
+		expect(await runInDurableObject(corpus(g2), (_i, st) => st.storage.sql.exec("SELECT full_name FROM repos").toArray())).toEqual([{ full_name: "org/alpha" }]);
+	});
+
+	it("a refused corpus restore never cancels a corpus export that is publishing, so no listed backup is deleted (#193 review B)", async () => {
+		await contextFor();
+		const name = `cb${crypto.randomUUID().slice(0, 6)}`, g = crypto.randomUUID().slice(0, 8);
+		await accountSql((sql) => {
+			const now = new Date().toISOString();
+			sql.exec("INSERT INTO profiles (name, object_name, generation, status, created_at, seq) VALUES (?, ?, ?, 'active', ?, 1)", name, `${OWNER}:${name}:${g}`, g, now);
+			sql.exec("INSERT INTO generations (id, profile, purpose, state, reserved_at, seq) VALUES (?, ?, 'live', 'active', ?, 1)", g, name, now);
+		});
+		const store = env.CORPUS_STORE!.get(env.CORPUS_STORE!.idFromName(`${OWNER}:${name}:${g}`));
+		await runInDurableObject(store, (_i, st) => {
+			for (const [k, v] of [["user_id", OWNER], ["profile", name], ["generation", g]]) st.storage.sql.exec("INSERT INTO corpus_store_meta (key, value) VALUES (?, ?)", k, v);
+			st.storage.sql.exec("INSERT INTO repos (rowid, full_name, owner, name, archived, private, commit_count, ref_count, empty) VALUES (7, 'org/alpha', 'org', 'alpha', 0, 1, 1, 1, 0)");
+		});
+		// The export's step waits in its retention, after its manifest landed: a published backup that is still finishing.
+		let pending = false, original: Env | undefined;
+		type Gated = { env: Env; releaseGate?: () => void };
+		await runInDurableObject(store, (instance) => {
+			const self = instance as unknown as Gated, real = self.env.BACKUPS;
+			const gate = new Promise<void>((done) => { self.releaseGate = done; });
+			original = self.env;
+			self.env = { ...original, BACKUPS: { put: (k: string, v: Uint8Array, o?: R2PutOptions) => real.put(k, v, o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				list: async (o: R2ListOptions) => { if (!pending && o.delimiter === "/") { pending = true; await gate; } return real.list(o); } } } as unknown as Env;
+		});
+		const release = () => runInDurableObject(store, (instance) => { (instance as unknown as Gated).releaseGate?.(); });
+		onTestFinished(async () => { await release(); await runInDurableObject(store, (instance) => { (instance as unknown as { env: Env }).env = original!; }); });
+		const id = (await value<Record<string, { id: string }>>(admin({ op: "export", profile: name, corpus: true })))[`corpus-${name}`]!.id;
+		const stepping = runDurableObjectAlarm(store);
+		for (let i = 0; i < 50 && !pending; i++) await admin({ op: "listExports" });
+		expect(pending).toBe(true);
+		expect((await env.BACKUPS.head(`exports/corpus-${name}/${id}/manifest.enc`)) !== null).toBe(true);
+		// A restore of an export that does not exist is refused, and leaves the publishing export alone.
+		const refused = admin({ op: "beginCorpusRestore", profile: name, export: "20200101T000000000Z-deadbeef" });
+		for (let i = 0; i < 5; i++) await admin({ op: "listExports" });
+		await release();
+		await stepping;
+		expect(await refused).toMatchObject({ ok: false, error: { code: "not_found" } });
+		for (let i = 0; i < 20; i++) await admin({ op: "listExports" });
+		expect(await listExports(env, `corpus-${name}`)).toContain(id);
+		expect(await readManifest(env, `corpus-${name}`, id, OWNER)).toMatchObject({ ok: true });
+	});
+
+	it("a deferred nightly retry survives a failed full export, and one waiting behind a full export that succeeds is merged into it (#193 review C)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Merge probe", type: "reference", description: "m", content: "merge body", profile: "personal" });
+		const acct = env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER)), personalStub = env.PROFILE.get(env.PROFILE.idFromName(`${OWNER}:personal:${await personal()}`));
+		const retry = () => accountSql((sql) => sql.exec<{ value: string }>("SELECT value FROM account_meta WHERE key = 'export_retry'").toArray()[0]?.value);
+		const queue = (at: number) => accountSql((sql) => sql.exec("INSERT OR REPLACE INTO account_meta (key, value) VALUES ('export_retry', ?)",
+			JSON.stringify({ id: crypto.randomUUID(), at, trigger: { scheduled_time: Date.parse("2026-12-01T03:17:00Z"), cron: "17 3 * * *" } })));
+		type Held = { ctx: DurableObjectState; releaseGate?: () => void; retrying: Promise<unknown> | null };
+		onTestFinished(async () => {
+			await runInDurableObject(acct, (instance) => { (instance as unknown as Held).releaseGate?.(); });
+			await runInDurableObject(personalStub, (_i, st) => { st.storage.sql.exec("DELETE FROM profile_meta WHERE key = 'blob-probe-c'"); });
+			await accountSql((sql) => { sql.exec("DELETE FROM account_meta WHERE key = 'export_retry'"); });
+		});
+		// A full manual export that fails leaves the queued nightly retry in place.
+		await queue(Date.now() + 3_600_000);
+		const queued = await retry();
+		await runInDurableObject(personalStub, (_i, st) => { st.storage.sql.exec("INSERT OR REPLACE INTO profile_meta (key, value) VALUES ('blob-probe-c', X'00')"); });
+		expect(await admin({ op: "export" })).toMatchObject({ ok: false, error: { code: "unavailable" } });
+		expect(await retry()).toBe(queued);
+		await runInDurableObject(personalStub, (_i, st) => { st.storage.sql.exec("DELETE FROM profile_meta WHERE key = 'blob-probe-c'"); });
+		// The lock held; a manual full export queues first, then the due retry from the alarm behind it.
+		await runInDurableObject(acct, (instance) => { const self = instance as unknown as Held; void exclusive(self.ctx.storage, () => new Promise<void>((done) => { self.releaseGate = done; })); });
+		const manual = admin({ op: "export" });
+		for (let i = 0; i < 5; i++) await admin({ op: "listExports" });
+		await queue(Date.now() - 1);
+		await runInDurableObject(acct, (_i, st) => st.storage.setAlarm(Date.now()));
+		await runDurableObjectAlarm(acct);
+		const waiting = () => runInDurableObject(acct, (instance) => (instance as unknown as Held).retrying !== null);
+		for (let i = 0; i < 50 && !(await waiting()); i++) await admin({ op: "listExports" });
+		expect(await waiting()).toBe(true);
+		await runInDurableObject(acct, (instance) => { (instance as unknown as Held).releaseGate?.(); });
+		expect(await manual).toMatchObject({ ok: true });
+		for (let i = 0; i < 200 && (await waiting()); i++) await admin({ op: "listExports" });
+		// The manual run cleared the retry, and the retry then found itself covered: no second, scheduled run.
+		expect(await retry()).toBeUndefined();
+		const s = await value<{ last_export: { trigger: Record<string, unknown> } | null }>(admin({ op: "restoreStatus" }));
+		expect(s.last_export?.trigger).toEqual({ kind: "manual" });
+	});
+
+	it("a corpus restore never runs a pending publication itself: it waits one bound for the alarm's, then answers busy (#193 review 2)", async () => {
+		await contextFor();
+		const name = `cp${crypto.randomUUID().slice(0, 6)}`, g = crypto.randomUUID().slice(0, 8);
+		await accountSql((sql) => {
+			const now = new Date().toISOString();
+			sql.exec("INSERT INTO profiles (name, object_name, generation, status, created_at, seq) VALUES (?, ?, ?, 'active', ?, 1)", name, `${OWNER}:${name}:${g}`, g, now);
+			sql.exec("INSERT INTO generations (id, profile, purpose, state, reserved_at, seq) VALUES (?, ?, 'live', 'active', ?, 1)", g, name, now);
+		});
+		const store = env.CORPUS_STORE!.get(env.CORPUS_STORE!.idFromName(`${OWNER}:${name}:${g}`));
+		await runInDurableObject(store, (_i, st) => {
+			for (const [k, v] of [["user_id", OWNER], ["profile", name], ["generation", g]]) st.storage.sql.exec("INSERT INTO corpus_store_meta (key, value) VALUES (?, ?)", k, v);
+			st.storage.sql.exec("INSERT INTO repos (rowid, full_name, owner, name, archived, private, commit_count, ref_count, empty) VALUES (7, 'org/alpha', 'org', 'alpha', 0, 1, 1, 1, 0)");
+		});
+		const exportId = async () => (await value<Record<string, { id: string }>>(admin({ op: "export", profile: name, corpus: true })))[`corpus-${name}`]!.id;
+		const first = await settled(name, g, await exportId());
+		// The next export's retention fails once its manifest is out: the job stays publishing, for the alarm to retry.
+		let failing = true, lists = 0, original: Env | undefined;
+		await runInDurableObject(store, (instance) => {
+			const self = instance as unknown as { env: Env }, real = self.env.BACKUPS;
+			original = self.env;
+			self.env = { ...original, BACKUPS: { put: (k: string, v: Uint8Array, o?: R2PutOptions) => real.put(k, v, o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				list: (o: R2ListOptions) => { lists++; return failing ? Promise.reject(new Error("r2 list down")) : real.list(o); } } } as unknown as Env;
+		});
+		onTestFinished(async () => { vi.restoreAllMocks(); await runInDurableObject(store, (instance) => { (instance as unknown as { env: Env }).env = original!; }); });
+		const second = await exportId();
+		await runDurableObjectAlarm(store);
+		const phase = () => runInDurableObject(store, (_i, st) => (JSON.parse(st.storage.sql.exec<{ value: string }>("SELECT value FROM corpus_store_meta WHERE key = 'export_job'").toArray()[0]?.value ?? "null") as { phase: string } | null)?.phase);
+		expect(await phase()).toBe("publishing");
+		const before = lists;
+		shortenDrain();
+		expect(await admin({ op: "beginCorpusRestore", profile: name, export: first })).toMatchObject({ ok: false, error: { code: "busy", details: { reason: "export_running" } } });
+		vi.restoreAllMocks();
+		// The restore path ran no step: R2 saw no retention list from it, and the job still waits for its alarm.
+		expect(lists).toBe(before);
+		expect(await phase()).toBe("publishing");
+		failing = false;
+		await runDurableObjectAlarm(store);
+		expect(await phase()).toBeUndefined();
+		expect(await listExports(env, `corpus-${name}`)).toEqual([first, second]);
+		expect(await admin({ op: "beginCorpusRestore", profile: name, export: first })).toMatchObject({ ok: true, value: { kind: "corpus", export: first } });
+		await value(admin({ op: "abortRestore" }));
+	});
+
+	it("a deferred retry whose admission times out after it was covered is merged, not queued again; an empty profile name is refused (#193 review 4)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Defer probe", type: "reference", description: "d", content: "defer body", profile: "personal" });
+		const acct = env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER));
+		type Held = { ctx: DurableObjectState; releaseGate?: () => void };
+		const retry = async () => JSON.parse(await accountSql((sql) => sql.exec<{ value: string }>("SELECT value FROM account_meta WHERE key = 'export_retry'").toArray()[0]?.value ?? "null")) as { id: string; at: number } | null;
+		const trigger = { scheduled_time: Date.parse("2026-12-01T03:17:00Z"), cron: "17 3 * * *" };
+		await runInDurableObject(acct, (instance) => { const self = instance as unknown as Held; void exclusive(self.ctx.storage, () => new Promise<void>((done) => { self.releaseGate = done; })); });
+		onTestFinished(async () => {
+			vi.restoreAllMocks();
+			await runInDurableObject(acct, (instance) => { (instance as unknown as Held).releaseGate?.(); });
+			await accountSql((sql) => { sql.exec("DELETE FROM account_meta WHERE key = 'export_retry'"); });
+		});
+		shortenDrain();
+		const merged = { ok: true, value: { merged: expect.any(String) } };
+		// Covered meanwhile (a full export cleared it): the timed-out retry queues nothing again.
+		await accountSql((sql) => { sql.exec("DELETE FROM account_meta WHERE key = 'export_retry'"); });
+		expect(await admin({ op: "export", trigger, retry: "covered-id" })).toMatchObject(merged);
+		expect(await retry()).toBeNull();
+		// Replaced meanwhile by a newer deferral: that one stays as it is.
+		await accountSql((sql) => sql.exec("INSERT INTO account_meta (key, value) VALUES ('export_retry', ?)", JSON.stringify({ id: "newer-id", at: 1, trigger })));
+		expect(await admin({ op: "export", trigger, retry: "older-id" })).toMatchObject(merged);
+		expect(await retry()).toMatchObject({ id: "newer-id", at: 1 });
+		// The queued retry itself defers again under its own id.
+		expect(await admin({ op: "export", trigger, retry: "newer-id" })).toMatchObject({ ok: false, error: { code: "busy", details: { reason: "export_lock_busy" } } });
+		expect((await retry())!.id).toBe("newer-id");
+		expect((await retry())!.at).toBeGreaterThan(Date.now());
+		vi.restoreAllMocks();
+		await runInDurableObject(acct, (instance) => { (instance as unknown as Held).releaseGate?.(); });
+		// An empty name would export the account alone and clear the queue as a full run: refused.
+		expect(await admin({ op: "export", profile: "" })).toMatchObject({ ok: false, error: { code: "validation" } });
+		expect((await retry())!.id).toBe("newer-id");
+	});
+
+	it("owner routes answer a held export, restore or wipe with 409 and an R2 or store failure with 503 (#193)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Route probe", type: "reference", description: "h", content: "route body", profile: "personal" });
+		const keys = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
+		const b64url = (b: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+		const enc = (o: unknown) => b64url(new TextEncoder().encode(JSON.stringify(o)));
+		const now = Math.floor(Date.now() / 1000);
+		const signing = `${enc({ alg: "RS256", typ: "JWT", kid: "routes-key" })}.${enc({ iss: env.CLERK_ISSUER, sub: env.OWNER_USER_ID, aud: [env.RESOURCE_URL], scope: "memory", iat: now, nbf: now, exp: now + 3600 })}`;
+		const token = `${signing}.${b64url(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keys.privateKey, new TextEncoder().encode(signing)))}`;
+		const realFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url === `${env.CLERK_FRONTEND_API}/.well-known/jwks.json`) return Response.json({ keys: [{ ...await crypto.subtle.exportKey("jwk", keys.publicKey), kid: "routes-key", alg: "RS256", use: "sig" }] });
+			return realFetch(input);
+		});
+		const acct = env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER)), personalStub = env.PROFILE.get(env.PROFILE.idFromName(`${OWNER}:personal:${await personal()}`));
+		let release!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		onTestFinished(async () => {
+			vi.restoreAllMocks(); resetKeyCache(); release();
+			await runInDurableObject(personalStub, (_i, st) => { st.storage.sql.exec("DELETE FROM profile_meta WHERE key = 'blob-probe-193'"); });
+		});
+		const post = async (path: string, body: unknown) => (await worker.fetch(new Request(`${new URL(env.RESOURCE_URL).origin}${path}`, { method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }), env, createExecutionContext())).status;
+		// A store that cannot be exported: the run fails as unavailable.
+		await runInDurableObject(personalStub, (_i, st) => { st.storage.sql.exec("INSERT OR REPLACE INTO profile_meta (key, value) VALUES ('blob-probe-193', X'00')"); });
+		expect(await post("/api/backups/export", { profile: "personal" })).toBe(503);
+		await runInDurableObject(personalStub, (_i, st) => { st.storage.sql.exec("DELETE FROM profile_meta WHERE key = 'blob-probe-193'"); });
+		await runInDurableObject(acct, (instance) => { void exclusive((instance as unknown as { ctx: DurableObjectState }).ctx.storage, () => gate); });
+		shortenDrain();
+		expect(await post("/api/backups/export", {})).toBe(409);
+		expect(await post("/api/profiles/personal/restore", { export: "latest" })).toBe(409);
+		expect(await post("/api/account/restore", { export: "latest" })).toBe(409);
+		expect(await post("/api/profiles/personal/wipe", { typed: "personal" })).toBe(409);
+	});
+
+	it("a profile restore begun while that profile's export publishes waits for it, so keep-two retention cannot drop the export it restores (#194)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Retention probe", type: "reference", description: "r", content: "retention body", profile: "personal" });
+		// Two complete exports: the next export's retention drops the older one.
+		const oldest = (await value<Record<string, { id: string }>>(admin({ op: "export", profile: "personal" }))).personal!.id;
+		await value(admin({ op: "export", profile: "personal" }));
+		expect(await listExports(env, "profile-personal")).toContain(oldest);
+		const stub = env.PROFILE.get(env.PROFILE.idFromName(`${OWNER}:personal:${await personal()}`));
+		let held = false, release!: () => void, original: Env | undefined;
+		const gate = new Promise<void>((done) => { release = done; });
+		// The third export waits on its first upload; the env stays swapped across the account's own request to it.
+		await runInDurableObject(stub, (instance) => {
+			const self = instance as unknown as { env: Env }, real = self.env.BACKUPS;
+			original = self.env;
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array) => { if (!held) { held = true; await gate; } return real.put(k, v); } } } as unknown as Env;
+		});
+		onTestFinished(async () => { release(); await runInDurableObject(stub, (instance) => { (instance as unknown as { env: Env }).env = original!; }); });
+		const exporting = admin({ op: "export", profile: "personal" });
+		for (let i = 0; i < 50 && !held; i++) await admin({ op: "listExports" });
+		expect(held).toBe(true);
+		let begun = false;
+		const restoring = admin({ op: "beginRestore", profile: "personal", export: oldest });
+		void restoring.then(() => { begun = true; });
+		// Round trips, no sleeps: an ungated begin would have read the manifest and opened the recovery by now.
+		for (let i = 0; i < 20; i++) await admin({ op: "listExports" });
+		expect(begun).toBe(false);
+		expect((await value<{ recovery: unknown }>(admin({ op: "restoreStatus" }))).recovery).toBeNull();
+		release();
+		expect(await exporting).toMatchObject({ ok: true });
+		// Retention dropped the oldest export before the begin read it: refused, and no recovery points at a deleted export.
+		expect(await listExports(env, "profile-personal")).not.toContain(oldest);
+		expect(await restoring).toMatchObject({ ok: false, error: { code: "not_found" } });
+		expect((await value<{ recovery: unknown }>(admin({ op: "restoreStatus" }))).recovery).toBeNull();
 	});
 });
 

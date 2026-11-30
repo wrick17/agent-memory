@@ -44,7 +44,8 @@ export default {
 	},
 	// The nightly export of every active profile and the account (section 18); a failure is kept as last_export_failed. The
 	// platform's own scheduledTime and cron travel as internal trigger metadata, which no public route can set. The deterministic
-	// health sweep (#11) runs after the export, whatever its outcome, so backup_overdue reads this night's result.
+	// health sweep (#11) runs after the export, whatever its outcome, so backup_overdue reads this night's result. The export waits at
+	// most a minute for the account's export lock; held longer, it is recorded and retried from the account's alarm (#193).
 	async scheduled(event, env, ctx): Promise<void> {
 		if (!env.OWNER_USER_ID) return;
 		const account = accountStub(env, env.OWNER_USER_ID);

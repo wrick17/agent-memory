@@ -596,7 +596,7 @@ describe("owner API", () => {
 		const status = (p: string) => send("GET", `/api/profiles/${p}/wipe`);
 		expect(await status(name)).toMatchObject({ status: 200, body: { status: "active", generation: gen, wipe: null } });
 		// A stale page's generation is refused before anything changes; so are a wrong name, a malformed field and a device token.
-		expect(await send("POST", `/api/profiles/${name}/wipe`, { typed: name, generation: "stale000" })).toMatchObject({ status: 400, body: { error: { code: "busy", details: { reason: "generation_changed" } } } });
+		expect(await send("POST", `/api/profiles/${name}/wipe`, { typed: name, generation: "stale000" })).toMatchObject({ status: 409, body: { error: { code: "busy", details: { reason: "generation_changed" } } } });
 		expect((await send("POST", `/api/profiles/${name}/wipe`, { typed: "wrong", generation: gen })).status).toBe(400);
 		expect((await send("POST", `/api/profiles/${name}/wipe`, { typed: name, generation: 7 })).status).toBe(400);
 		const { token } = await deviceToken(`wipe-device-${tag}`, ["read", "write"], ["personal"], "personal");
