@@ -265,6 +265,114 @@ Sessions captured before project tagging have no project link. `agent-memory lin
 
 Journals need no command: when an agent writes a journal with `save_memory` or `append_memory` and passes `repo` with a `github.com` remote, the Worker links the journal to that project if it exists. The link is part of that write, so undoing the write removes it. A remote through an SSH host alias links nothing, because the Worker cannot resolve the alias.
 
+### Staged backfill of past sessions
+
+`agent-memory backfill` with no options queues every transcript whose cursor is behind and that has a route. To capture a long history safely, run it in stages instead. Each stage goes through the normal capture path, and each is checked before the next one starts.
+
+| Command | What it does |
+|---|---|
+| `agent-memory backfill --dry-run` | Prints counts per tier, the last stage's local check and the next stage. Writes and sends nothing. |
+| `agent-memory backfill --stage` | Finishes queueing the last stage if that was cut short, or checks it, then queues the next one. Exits 1 if a session could not be queued. |
+| `agent-memory backfill --verify` | Checks the last stage in the store, with the job token and the read token (`read_token_file`). Exits 0 when it passed, 3 while it is in progress and 1 on an anomaly. |
+
+Options for `--dry-run` and `--stage`:
+
+- `--tier repo|workspace|rest` limits a stage to one tier.
+- `--max-sessions N` caps a stage's sessions. The default is 10.
+- `--max-mb N` caps a stage's transcript size. The default is 25 MB, and no stage goes over it.
+- `--claude-home DIR` names a Claude Code config folder. Repeat it for each account; without it, the client's own folder is used.
+- `--client claude-code|codex` scans one client only.
+- `--oversized` (with `--stage`) queues one transcript bigger than the cap, as a stage of its own. Without it, such transcripts are only counted (`oversized`).
+- `--accept-anomalies` (with `--stage`) queues the next stage even though the last one failed its check.
+
+**Order.** Sessions in a GitHub checkout that capture links to a project come first (`repo`). Sessions in a `capture.workspaces` folder with no project come next (`workspace`). Everything else comes last (`rest`). Within a tier, the least recently written transcript goes first. A stage never mixes tiers. Claude Code sub-agents are sessions of their own (`<session>:agent-<id>`), staged, capped and checked like the rest.
+
+**Routing.** A backfilled session never goes to the device default:
+
+- A session whose checkout still exists routes by its repo, as live capture does.
+- A session whose checkout is gone routes by the remote recorded when it ran: in capture state, or in a Codex transcript's `session_meta`.
+- Capture asks `/v1/capture` first and sends nothing until the lookup succeeds. If no routing rule picks the profile, it holds the session (`route_hold`). The same happens if the lookup is refused (403) or fails for good (400, such as `route_required`). Nothing is spooled, and the server's reason is kept.
+- A hold stays through the SessionStart sweep and later backfills. The session's own live hook, or a live parent's sub-agent trigger, looks the route up again. It releases the hold only when a routing rule confirms the profile.
+- The profile the rule picks is pinned on every upload and lookup of the session's new ranges.
+- Every staged session goes where the server already holds it, since another device may have captured it. Before a stage is queued, the read token is asked which profiles hold each session, and the ranges' pins are counted too. A session is pinned to the one profile found. If its placement cannot be settled, it is left out of the stage and reported. That happens when two profiles hold it, or when the read token cannot read every profile captures can go to.
+- Sessions with no route (checkout gone, no recorded remote, or held) are counted and never queued.
+
+**What a stage skips:**
+
+- Sessions already captured and consolidated.
+- Sessions with a trigger already queued.
+- Transcripts written in the last 2 hours. Their own hooks capture them.
+- Sessions with no route.
+- Transcripts bigger than the stage cap, unless `--oversized`.
+- Sessions with a refused range (#140). See [Retrying refused captures](#retrying-refused-captures).
+- Sessions with a stuck range. The capture sweep retries those.
+
+**The check.** Each session in the last stage must be:
+
+- Captured: its cursor covers the transcript.
+- Consolidated: every range is acknowledged.
+- Tagged: it has the same project as when it was queued. The check names why a session has no project, for example `no_git_remote` or `cwd_missing`.
+- Stored: every range of the session is consolidated in the one intended profile (the stage's resolved placement, else the profile capture pinned). The job token reads this from `/v1/capture`. The session must also be held there with the expected project link, read with the read token from `POST /v1/capture/sessions`. A Worker older than this change has no such route, so every stage fails its check until the Worker is deployed.
+
+A session whose trigger is still queued, or that the server could not be asked about just now, is in progress. Anything else is an anomaly, and `--stage` refuses to queue more until you fix it or pass `--accept-anomalies`. The dry run's counts are local: `done` there does not prove a stored link.
+
+**State.** Each stage's manifest is published whole as a new file, `~/.agent-memory/backfill/stage-NNNN.json`, holding session ids, transcript paths, working folders, recorded remotes (with any credentials removed) and resolved profiles. `stage-NNNN.queued` marks that every session was queued. Manifests are never overwritten or deleted. Backfill never edits capture state by hand or removes a transcript.
+
+**Running the stages.** Deploy the Worker first. Then run the first stage attended:
+
+```sh
+agent-memory backfill --dry-run --claude-home ~/.claude
+agent-memory backfill --stage --claude-home ~/.claude
+agent-memory run
+agent-memory backfill --verify
+```
+
+Then run the same three commands on a schedule:
+
+```sh
+agent-memory backfill --stage --claude-home ~/.claude; agent-memory run; agent-memory backfill --verify
+```
+
+A stage that is still in progress queues nothing, so a repeated run is safe. After an anomaly, `--stage` and `--verify` exit 1 and the backfill stops advancing until you act. When nothing is left to queue, `--stage` says so.
+
+### Retrying refused captures
+
+When the server refuses a capture with HTTP 403, the client marks the range refused and keeps no text for it. It also keeps the server's short reason, such as `forbidden: this caller may not use profile 'personal'`, in the session's state file. Tokens are never kept. Every range also records the SHA-256 of its exact bytes.
+
+Once the cause is fixed, for example with a device token that may write to the profile, re-capture those ranges from their transcripts:
+
+| Command | What it does |
+|---|---|
+| `agent-memory run --retry-refused --dry-run` | Lists the sessions with refused ranges, grouped by route, the ones it would skip, and how many ranges have no byte hash. Local only. |
+| `agent-memory run --retry-refused --dry-run --routes` | Also works out each session's target profile with the server's reads, or why it would stop. Stores nothing. |
+| `agent-memory run --retry-refused [--max-sessions N]` | Retries up to N sessions (default 10), then runs the normal capture and learning. |
+| `agent-memory run --retry-refused --session ID --profile P` | Retries one session into an explicit profile. |
+| `--accept-unverified-bytes` | Also retries ranges recorded before byte hashes existed. Their bytes can be checked only by the 4 KB prefix and the line edges. It never covers a range whose recorded hash no longer matches. |
+
+How a retry works:
+
+1. It takes the same lock as any run, and first queues again any retry that was prepared but lost its trigger.
+2. It takes sessions in rotation: never tried first, then the oldest last attempt. A session refused again does not block the rest.
+3. It picks one target profile before writing anything:
+   - The route comes from `/v1/capture` with the job token: the explicit profile, or a routing rule's profile, never the device default. A 400 stops the session.
+   - The session's placement comes from the read token (`POST /v1/capture/sessions`): every profile it may read that holds the session, plus the profiles pinned on its accepted ranges.
+   - One such profile is the target. Two stop the session as ambiguous.
+   - It also stops when an earlier placement cannot be ruled out: whenever the read token cannot read every profile captures can go to. A refused range proves nothing, because its heuristic digest may have landed before the 403.
+   - With no placement, a profile named in the original refusal is the target.
+   - An explicit profile that disagrees with this evidence stops the session.
+4. It reads the transcript once, then checks it:
+   - the prefix still matches
+   - each range sits on line edges
+   - each range's recorded byte hash still matches
+5. From those same bytes it rebuilds the text under the same range id, pinned to the target on every upload and lookup.
+6. Ranges the target already holds are adopted, and the cursor advance is saved with them.
+7. The drain consolidates only the prepared ranges and reconciles the cursor. A new tail of the transcript is left to ordinary capture. `digested_to` never moves.
+8. A range refused again, stopped, or whose bytes changed stays refused, with the attempt recorded, and can be retried later.
+
+The command exits 0 only when every range it attempted ended consolidated. A range rejected for changed bytes counts against it.
+
+A session whose working folder is gone and whose remote was never recorded has no route to check. The dry run lists it with the folder it ran in. Retry it only with `--session ID --profile P`, after you confirm the profile.
+
 ### Readable rewrites (local trial)
 
 The dashboard can show a plain-English rewrite of long entry text, written by `gpt-6-luna` on your ChatGPT plan. It is off unless one of the settings below is set, and it is meant for a local `wrangler dev` run. Nothing goes into `wrangler.jsonc`. With it on, a **Plain English** switch appears above each page. Turn it on, and each long text in view (a block with a **Show more** button, or a journal entry, summary or description of 160 or more characters) is rewritten, a few cards per request, with a loader on each card until its rewrite arrives. The rewrite is labelled **AI rewrite**, and **Show original** switches back. Navigating away cancels the rewrites still running. Rewrites are cached in the Worker, one per text, for every device.

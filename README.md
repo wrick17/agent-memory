@@ -27,7 +27,7 @@ The brief, fact synthesis and the loop guard are off in a new client. Turn them 
 
 ### The learning loop
 
-1. **Capture.** When a session stops or ends, the client hooks redact the transcript into a short digest and upload it. The full transcript stays local.
+1. **Capture.** When a session stops or ends, the client hooks redact the transcript into a short digest and upload it. The full transcript stays local. Past sessions are captured the same way with `agent-memory backfill --stage`, a few at a time.
 2. **Detect.** In a GitHub checkout, the client also sends a repo-fact report: hashes, fact keys and outcomes, never command output or paths.
 3. **Learn.** The server queues review items from digests and housekeeping rules. A capture run handles due captures before each lease and keeps leasing up to 40 open items per profile while leases settle items. Items the model leaves unanswered run again in smaller prompts within the lease. The batch judges each one locally with `codex exec`, and sends back lessons, decisions and preference updates.
 4. **Guide.** At the next session start, the Worker builds the brief from the repo's profile and `me`. The client injects it into the agent's context.

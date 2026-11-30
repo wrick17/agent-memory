@@ -120,6 +120,27 @@ export async function deviceV2(request: Request, env: Env, url: URL, waitUntil: 
 		if (!ref) return forbidden(`this token cannot use profile '${q.data.profile}'`);
 		return reply(await profileStub(env, ref).readV2(ref, { kind: "accepted_candidates", cursor: q.data.cursor ?? null, limit: q.data.limit ?? 100 }));
 	}
+	// #137/#140 capture verification, read scope: where each named session is held, among the profiles this token may read (or the
+	// one it names), with its stored project link. complete says whether that covers every active profile captures can go to,
+	// so a client can tell "held nowhere" from "held nowhere it can see". Range recovery stays on /v1/capture with the job token.
+	if (path === "/v1/capture/sessions" && method === "POST") {
+		const c = await deviceCaller(request, env);
+		if (c instanceof Response) return c;
+		if (!c.caller.scopes.includes("read")) return forbidden("this token cannot read");
+		const body = await boundedJson(request, 64_000);
+		if (body instanceof Response) return body;
+		const p = z.object({ range_ids: z.array(z.string().min(1).max(256)).min(1).max(64), profile: profileName.optional() }).strict().safeParse(body.value);
+		if (!p.success) return invalid(issues(p.error));
+		const refs = p.data.profile ? [usable(c, p.data.profile)] : c.profiles.filter((x) => x.profile !== "me" && mayUse(c.caller, x.profile));
+		if (refs.some((r) => !r)) return forbidden(`this token cannot use profile '${p.data.profile}'`);
+		const profiles: Record<string, unknown> = {};
+		for (const ref of refs as ProfileRef[]) {
+			const r = await profileStub(env, ref).captureSessions(ref, p.data.range_ids);
+			if (!r.ok) return reply(r);
+			profiles[ref.profile] = r.value;
+		}
+		return json({ profiles, complete: c.known.filter((k) => k !== "me").every((k) => mayUse(c.caller, k)) });
+	}
 	// #11 the job device's capture report: allowlisted counts and times only; its device is the token's.
 	if (path === "/v1/status" && method === "POST") {
 		const c = await deviceCaller(request, env);

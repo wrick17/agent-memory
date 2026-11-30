@@ -36,21 +36,38 @@ beforeEach(() => { process.env.AGENT_MEMORY_HOME = path.join(tmp, `home-${++n}`)
 // Only the read-only check of this test home's job label ever reaches launchctl.
 afterEach(() => { for (const a of launchctlCalls) assert.deepEqual(a, ["print", `gui/${process.getuid()}/com.agent-memory.batch.test`]); });
 
-/** The /v1/ingest and /v1/capture contract in memory, with switches to simulate a crash or an outage. */
+/**
+ * The /v1/ingest and /v1/capture contract in memory, with switches to simulate a crash or an outage. Each profile has its own
+ * store, as on the server: a body routes to its explicit profile, else to routeOf(repo) (default: "work" by a rule). A profile in
+ * deny refuses with the server's 403 body. parts and manifests are the "work" store's, for tests that use one profile.
+ */
 function fakeServer() {
-	const parts = new Map(), manifests = new Map(), log = [];
-	const s = { parts, manifests, log, failAfter: Infinity, offline: false, calls: 0 };
+	const stores = new Map(), log = [];
+	const store = (p) => { if (!stores.has(p)) stores.set(p, { parts: new Map(), manifests: new Map(), sessions: new Map() }); return stores.get(p); };
+	const s = { stores, store, log, failAfter: Infinity, offline: false, calls: 0, deny: new Set(), dropLinks: false, stateCalls: [],
+		routeOf: () => ({ profile: "work", routed_by: "rule:fake" }) };
+	Object.defineProperties(s, { parts: { get: () => store("work").parts }, manifests: { get: () => store("work").manifests } });
+	const routed = (body) => {
+		const r = body.profile ? { profile: body.profile, routed_by: "explicit" } : s.routeOf(body.repo);
+		if (s.deny.has(r.profile)) throw Object.assign(new Error("HTTP 403"), { status: 403, error: { code: "forbidden", message: `this caller may not use profile '${r.profile}' (${r.routed_by})` } });
+		return r;
+	};
+	const rangesOf = (st, ids) => Object.fromEntries(ids.map((id) => [id, { parts: [...st.parts.entries()].filter(([k]) => k.startsWith(`${id}|consolidated|`)).map(([k, v]) => ({ part_id: k.split("|")[2], sha256: v.sha256 })),
+		heuristic: st.parts.has(`${id}|heuristic|-`), consolidated: st.manifests.has(id) }]));
 	s.ingest = async (batch) => {
 		if (s.offline || s.calls++ >= s.failAfter) throw new Error("network down");
+		const st = store(routed(batch).profile);
 		log.push(JSON.parse(JSON.stringify(batch)));
 		const out = [];
 		for (const d of batch.digests) {
 			const key = `${d.range_id}|${d.capture_status}|${d.part_id}`;
 			if (sha(d.body) !== d.sha256 || Buffer.byteLength(d.body) > 8192) { out.push({ status: "refused", reason: "invalid" }); continue; }
-			const prior = parts.get(key);
+			const prior = st.parts.get(key);
 			if (prior) { out.push({ status: prior.sha256 === d.sha256 ? "replayed" : "refused", reason: prior.sha256 === d.sha256 ? undefined : "hash_conflict" }); continue; }
-			parts.set(key, { sha256: d.sha256, body: d.body });
+			st.parts.set(key, { sha256: d.sha256, body: d.body });
 			out.push({ status: "stored" });
+			const k = `${batch.session.client}:${batch.session.id}`, linked = st.sessions.get(k) ?? null;
+			st.sessions.set(k, linked ?? (!s.dropLinks && /^github:[^/]+\/[^/]+$/.test(batch.project ?? "") ? batch.project.toLowerCase() : null));
 		}
 		for (const m of batch.manifests) {
 			const [, a, b] = /(\d+)-(\d+)$/.exec(m.range_id).map(Number);
@@ -58,21 +75,46 @@ function fakeServer() {
 			let at = a, ok = sorted.length > 0;
 			for (const p of sorted) {
 				const [x, y] = p.part_id.split("-").map(Number);
-				const held = parts.get(`${m.range_id}|consolidated|${p.part_id}`);
+				const held = st.parts.get(`${m.range_id}|consolidated|${p.part_id}`);
 				if (x !== at || !held || held.sha256 !== p.sha256 || JSON.parse(held.body).dropped.corrections || JSON.parse(held.body).dropped.decisions) ok = false;
 				at = y;
 			}
 			if (!ok || at !== b) { out.push({ status: "refused", reason: "not_tiled" }); continue; }
-			manifests.set(m.range_id, sorted);
+			st.manifests.set(m.range_id, sorted);
 			out.push({ status: "stored" });
 		}
 		return out;
 	};
-	s.state = async (ids) => {
+	s.state = async (ids, repo, profile) => {
 		if (s.offline) throw new Error("network down");
-		return Object.fromEntries(ids.map((id) => [id, { parts: [...parts.entries()].filter(([k]) => k.startsWith(`${id}|consolidated|`)).map(([k, v]) => ({ part_id: k.split("|")[2], sha256: v.sha256 })), consolidated: manifests.has(id) }]));
+		const r = routed({ repo, profile });
+		s.stateCalls.push(r.profile);
+		return rangesOf(store(r.profile), ids);
 	};
-	s.storedText = () => [...parts.values()].map((p) => p.body).join("\n");
+	s.route = async (ids, { repo, profile } = {}) => {
+		if (s.offline) throw new Error("network down");
+		const r = routed({ repo, profile });
+		return { ...r, ranges: rangesOf(store(r.profile), ids) };
+	};
+	// The read token's POST /v1/capture/sessions: presence and project link in each profile it may read (profiles); complete says
+	// whether those are all the profiles captures can go to. The same object serves as the read client in tests.
+	s.profiles = ["work", "personal"];
+	s.complete = true;
+	s.captureSessions = async ({ range_ids, profile }) => {
+		if (s.offline) throw new Error("network down");
+		if (profile && !s.profiles.includes(profile)) throw Object.assign(new Error("HTTP 403"), { status: 403 });
+		const profiles = {};
+		for (const p of profile ? [profile] : s.profiles) {
+			const st = store(p);
+			profiles[p] = {};
+			for (const id of range_ids) {
+				const m = /^(claude-code|codex):(.+):[0-9a-f]{8,64}:\d+-\d+$/.exec(id), k = m && `${m[1]}:${m[2]}`;
+				if (k) profiles[p][k] = { held: st.sessions.has(k), project_key: st.sessions.get(k) ?? null };
+			}
+		}
+		return { profiles, complete: s.complete };
+	};
+	s.storedText = () => [...stores.values()].flatMap((st) => [...st.parts.values()].map((p) => p.body)).join("\n");
 	return s;
 }
 
@@ -371,6 +413,142 @@ describe("capture protocol", () => {
 		assert.ok(Object.values(r.outcomes).every((o) => o === "refused"));
 		assert.deepEqual(fs.readdirSync(spoolDir), []);
 		assert.ok(!fs.readdirSync(pendingDir).some((x) => x.includes("refused-b")));
+	});
+
+	const quiet = async (fn) => {
+		const write = process.stdout.write;
+		process.stdout.write = () => true;
+		try { return await fn(); } finally { process.stdout.write = write; }
+	};
+	const readState = (session) => JSON.parse(fs.readFileSync(am.statePath("claude-code", session), "utf8"));
+	const writeState = (session, st) => am.writePrivate(am.statePath("claude-code", session), JSON.stringify(st));
+
+	it("run --retry-refused (#140) rebuilds a refused range under its range id, pinned to one profile, leaves a new tail to ordinary capture, and exits on the final outcome", async () => {
+		const server = fakeServer(), tools = { server, reader: server, runner: keepAllRunner() }, { retryMain, refusedPlan } = await import("./backfill.mjs");
+		server.routeOf = () => ({ profile: "personal", routed_by: "rule:fake" });
+		server.deny.add("personal");
+		const f = transcript("retry-r", [claudeLine("user", "We decided to keep the retry note."), claudeLine("assistant", "Ok.")]);
+		await am.processSession(trigger("claude-code", "retry-r", f), { server, runner: keepAllRunner() });
+		const before = readState("retry-r"), [id] = Object.keys(before.ranges);
+		// The 403 body's reason is kept, and the range's exact bytes are hashed when it is recorded.
+		assert.deepEqual([before.ranges[id].status, before.ranges[id].detail], ["refused", "forbidden: this caller may not use profile 'personal' (rule:fake)"]);
+		assert.equal(before.ranges[id].sha256, sha(fs.readFileSync(f).subarray(before.ranges[id].start, before.ranges[id].end)));
+		// Still refused: the range stays refused with the attempt, and the exit code says so.
+		assert.equal(await quiet(() => retryMain(["--retry-refused"], "run", tools)), 1);
+		assert.deepEqual([readState("retry-r").ranges[id].status, readState("retry-r").ranges[id].retry.result], ["refused", "refused"]);
+		// Allowed now, while the default route moved to work and the session grew: the profile the refusal named holds every upload and
+		// state lookup of the retried range, and the new tail is not read by the retry at all.
+		server.deny.clear();
+		server.routeOf = () => ({ profile: "work", routed_by: "rule:fake" });
+		server.log.length = 0;
+		server.stateCalls.length = 0;
+		fs.appendFileSync(f, claudeLine("user", "We decided the tail goes by ordinary capture."));
+		assert.equal(await quiet(() => retryMain(["--retry-refused"], "run", tools)), 0);
+		const after = readState("retry-r");
+		assert.deepEqual([after.ranges[id].status, after.ranges[id].profile, after.ranges[id].retried.evidence, Object.keys(after.ranges).length, after.digested_to, after.consolidated_to],
+			["consolidated", "personal", "refusal", 1, before.digested_to, before.digested_to]);
+		assert.ok(server.store("personal").manifests.has(id) && server.store("work").parts.size === 0, "every part and the manifest in the pinned profile");
+		assert.ok(server.log.length && server.log.every((x) => x.profile === "personal") && server.stateCalls.length && server.stateCalls.every((p) => p === "personal"));
+		assert.ok(!server.storedText().includes("ordinary capture"), "the tail was not sent with the retry");
+		assert.deepEqual(await refusedPlan(), [], "nothing is left to retry");
+		// The session's own next hook captures the tail where ordinary routing sends it.
+		await am.processSession(trigger("claude-code", "retry-r", f), { server, runner: keepAllRunner() });
+		assert.ok([...server.store("work").manifests.keys()].some((k) => k.endsWith(`:${before.digested_to}-${fs.statSync(f).size}`)));
+	});
+
+	it("retries only into a session's placement and stops when an earlier placement cannot be ruled out; rejected bytes fail the run", async () => {
+		const server = fakeServer(), { prepareRefused, refusedPlan, retryMain } = await import("./backfill.mjs");
+		const pad = (i) => claudeLine("user", `We decided step ${i}: ${"keep the placement note. ".repeat(30)}`);
+		// One range accepted into work by ordinary capture (no pin recorded), then a later range refused, with no reason kept (legacy).
+		const m = transcript("mixed", [pad(0), pad(1), pad(2), pad(3), pad(4), pad(5)]);
+		await am.processSession(trigger("claude-code", "mixed", m), { server, runner: keepAllRunner() });
+		server.deny.add("work");
+		fs.appendFileSync(m, pad(6) + pad(7));
+		await am.processSession(trigger("claude-code", "mixed", m), { server, runner: keepAllRunner() });
+		const st = readState("mixed"), refusedId = Object.keys(st.ranges).find((k) => st.ranges[k].status === "refused");
+		assert.ok(st.ranges[refusedId].start > 4096, "the refused range lies past the epoch's 4 KB prefix");
+		delete st.ranges[refusedId].detail;
+		writeState("mixed", st);
+		server.deny.clear();
+		server.routeOf = () => ({ profile: "personal", routed_by: "rule:fake" });
+		// A profile outside what the read token sees could hold the unpinned range: stop rather than guess.
+		server.complete = false;
+		assert.deepEqual((await prepareRefused(server, { reader: server })).map((x) => [x.result, x.reason]), [["stopped", "placement_incomplete"]]);
+		server.complete = true;
+		// Today's route says personal, but work holds the session: the only target, and an explicit personal stops.
+		assert.deepEqual((await prepareRefused(server, { reader: server, session: "mixed", profile: "personal" })).map((x) => [x.result, x.reason]), [["stopped", "placement_conflict:work"]]);
+		// Both profiles holding the session is ambiguous.
+		server.store("personal").sessions.set("claude-code:mixed", null);
+		assert.deepEqual((await prepareRefused(server, { reader: server })).map((x) => [x.result, x.reason]), [["stopped", "placement_ambiguous:personal,work"]]);
+		server.store("personal").sessions.clear();
+		// A wholly refused session is no proof nothing landed: its heuristic reached work before consolidation got the 403. The
+		// server's placement wins over today's route, and when the read cannot see every profile it stops.
+		const landed = transcript("landed", [claudeLine("user", "We decided the heuristic landed first."), claudeLine("assistant", "Ok.")]);
+		server.deny.add("work");
+		server.routeOf = () => ({ profile: "work", routed_by: "rule:fake" });
+		await am.processSession(trigger("claude-code", "landed", landed), { server, runner: keepAllRunner() });
+		server.deny.clear();
+		server.routeOf = () => ({ profile: "personal", routed_by: "rule:fake" });
+		server.store("work").sessions.set("claude-code:landed", null);
+		server.complete = false;
+		assert.deepEqual((await prepareRefused(server, { reader: server, session: "landed" })).map((x) => [x.result, x.reason]), [["stopped", "placement_incomplete"]]);
+		server.complete = true;
+		assert.deepEqual((await prepareRefused(server, { reader: server, session: "landed" })).map((x) => [x.result, x.profile, x.evidence]), [["retried", "work", "placement"]]);
+		// Bytes changed inside the range (same length, prefix untouched): its span hash no longer matches. It is rejected, recorded,
+		// never covered by the legacy flag, and the run exits 1.
+		const bytes = fs.readFileSync(m), at = st.ranges[refusedId].start + 40;
+		bytes[at] = bytes[at] === 0x61 ? 0x62 : 0x61;
+		fs.writeFileSync(m, bytes);
+		assert.equal(await quiet(() => retryMain(["--retry-refused", "--accept-unverified-bytes"], "run", { server, reader: server, runner: keepAllRunner() })), 1);
+		assert.deepEqual([readState("mixed").ranges[refusedId].status, readState("mixed").ranges[refusedId].retry.reason], ["refused", "bytes_changed"]);
+		// Without a span hash (a legacy range) the change cannot be seen; such ranges are counted and need the operator's flag.
+		const legacy = readState("mixed");
+		delete legacy.ranges[refusedId].sha256;
+		writeState("mixed", legacy);
+		assert.deepEqual((await refusedPlan()).map((x) => [x.legacy, x.needs_flag]), [[1, true]]);
+		assert.deepEqual((await prepareRefused(server, { reader: server })).map((x) => x.skip), ["unverified_bytes"]);
+		const done = await prepareRefused(server, { reader: server, acceptUnverified: true });
+		assert.deepEqual(done.map((x) => [x.result, x.profile, x.evidence]), [["retried", "work", "placement"]]);
+		assert.equal(readState("mixed").ranges[refusedId].retried.unverified_bytes, true);
+		await am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		assert.ok(server.store("work").manifests.has(refusedId) && !server.store("personal").manifests.size);
+	});
+
+	it("requeues prepared retries that lost their trigger, saves the cursor with an adoption, and rotates past repeat refusals", async () => {
+		const server = fakeServer(), { prepareRefused, retryMain } = await import("./backfill.mjs");
+		const make = (name) => transcript(name, [claudeLine("user", `We decided ${name}.`), claudeLine("assistant", "Ok.")]);
+		const files = Object.fromEntries(["rot-a", "rot-b", "strand", "adopt"].map((n) => [n, make(n)]));
+		// adopt: captured into work, then its local record lost the acknowledgement (as after a crash) and reads refused.
+		await am.processSession(trigger("claude-code", "adopt", files.adopt), { server, runner: keepAllRunner() });
+		const ad = readState("adopt"), [adoptId] = Object.keys(ad.ranges);
+		Object.assign(ad.ranges[adoptId], { status: "refused", reason: "http_403" });
+		ad.consolidated_to = 0;
+		writeState("adopt", ad);
+		server.deny.add("work");
+		for (const n of ["rot-a", "rot-b", "strand"]) await am.processSession(trigger("claude-code", n, files[n]), { server, runner: keepAllRunner() });
+		// Repeat refusals: each run records its attempt, so the next one starts with sessions not yet tried.
+		const first = await prepareRefused(server, { reader: server, maxSessions: 1 }), second = await prepareRefused(server, { reader: server, maxSessions: 1 });
+		assert.deepEqual([first.find((x) => x.result)?.session, second.find((x) => x.result)?.session], ["adopt", "rot-a"]);
+		server.deny.clear();
+		// Adoption alone: the cursor moves in the same save, with no drain needed.
+		assert.deepEqual((await prepareRefused(server, { reader: server, session: "adopt" })).map((x) => [x.result, x.adopted]), [["retried", 1]]);
+		assert.deepEqual([readState("adopt").ranges[adoptId].status, readState("adopt").consolidated_to], ["consolidated", ad.digested_to]);
+		// Prepared, then the trigger is lost before any drain: the next retry run queues it again.
+		await prepareRefused(server, { reader: server, session: "strand" });
+		fs.rmSync(path.join(am.home(), "queue", "claude-code-strand.json"));
+		assert.deepEqual((await prepareRefused(server, { reader: server, session: "strand" })).map((x) => x.result), ["requeued"]);
+		assert.equal(await quiet(() => retryMain(["--retry-refused", "--max-sessions", "9"], "run", { server, reader: server, runner: keepAllRunner() })), 0);
+		for (const n of ["rot-a", "rot-b", "strand"]) assert.ok(Object.values(readState(n).ranges).every((r) => r.status === "consolidated"), n);
+	});
+
+	it("keeps a token-free reason from a 403 body", async () => {
+		const job = path.join(am.home(), "job-token"), real = globalThis.fetch;
+		am.writePrivate(job, "job-secret\n");
+		globalThis.fetch = async () => new Response('{"error":{"code":"forbidden","message":"this caller may not use profile \'personal\' (rule:x) Bearer abcdefgh12345678"}}', { status: 403 });
+		try {
+			const e = await am.httpServer({ server: "https://memory.example", token_file: job }).ingest({ session: { client: "codex", id: "s" }, digests: [], manifests: [] }).catch((x) => x);
+			assert.deepEqual(am.refusal(e), { status: "refused", reason: "http_403", detail: "forbidden: this caller may not use profile 'personal' (rule:x) [REDACTED]" });
+		} finally { globalThis.fetch = real; }
 	});
 
 	it("settles a Codex session with a null hook path and no rollout as ephemeral, finds the rollout if it turns up, and starts a new epoch on a rewrite", async () => {
@@ -1820,6 +1998,199 @@ describe("doctor and backfill (#18)", () => {
 		assert.deepEqual([...new Set(server.log.map((b) => b.session.id))].sort(), [id, "bf-claude"].sort());
 		const again = backfill({ env });
 		assert.deepEqual([again.queued, again.current], [0, 2]);
+	});
+
+	// Staged backfill (#137): a store with repo, workspace-root and other sessions, one still live and one the server refused before.
+	const stagedStores = () => {
+		const stores = fs.mkdtempSync(path.join(tmp, "staged-")), env = { CLAUDE_CONFIG_DIR: path.join(stores, "claude"), CODEX_HOME: path.join(stores, "codex") };
+		const ws = path.join(stores, "ws"), repo = path.join(ws, "app"), other = path.join(stores, "elsewhere");
+		fs.mkdirSync(repo, { recursive: true });
+		fs.mkdirSync(other);
+		spawnSync("git", ["init", "-q", repo]);
+		spawnSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/Acme/App.git"]);
+		am.writePrivate(path.join(am.home(), "config.json"), JSON.stringify({ capture: { workspaces: { apps: ws } } }));
+		const days = (d) => Date.now() / 1000 - d * 86_400;
+		const session = (name, cwd, age, file = path.join(env.CLAUDE_CONFIG_DIR, "projects", "-p", `${name}.jsonl`)) => {
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, claudeLine("user", `We decided to keep ${name}.`, { cwd }));
+			if (age) fs.utimesSync(file, days(age), days(age));
+			return file;
+		};
+		return { stores, env, ws, repo, other, session };
+	};
+	const readState = (name) => JSON.parse(fs.readFileSync(am.statePath("claude-code", name), "utf8"));
+	const silent = async (fn) => {
+		const write = process.stdout.write;
+		process.stdout.write = () => true;
+		try { return await fn(); } finally { process.stdout.write = write; }
+	};
+
+	it("staged backfill reconciles each tier, then queues one bounded stage at a time, repo sessions oldest first with their sub-agents, and verifies each in the store", async () => {
+		const { stores, env, ws, repo, other, session } = stagedStores();
+		session("r2", repo, 20); session("r1", repo, 30); session("r3", repo, 10); session("live", repo, 0); session("refused", repo, 40);
+		session("w1", ws, 50); session("x1", other, 60);
+		// A sub-agent of r1 is a session of its own: listed, staged, capped and verified like any other.
+		session("sub", repo, 25, path.join(env.CLAUDE_CONFIG_DIR, "projects", "-p", "r1", "subagents", "agent-a1.jsonl"));
+		// A session whose checkout is gone and whose remote was never recorded has no route: counted, never queued.
+		const gone = path.join(stores, "gone");
+		fs.mkdirSync(gone);
+		session("g1", gone, 70);
+		fs.rmdirSync(gone);
+		am.writePrivate(am.statePath("claude-code", "refused"), JSON.stringify({ digested_to: 10, consolidated_to: 0, ranges: { a: { start: 0, end: 10, status: "refused", reason: "http_403" } } }));
+		const { stage, reconcile, selectStage, verifyStage, lastStage, main, backfill } = await import("./backfill.mjs");
+		const dry = await stage({ dryRun: true, env, maxSessions: 2 });
+		const counts = reconcile(dry.rows);
+		assert.deepEqual(counts.repo, { total: 6, done: 0, remaining: 5, ready: 4, queued: 0, live: 1, oversized: 0, no_route: 0, refused: 1, stuck: 0 });
+		assert.deepEqual([counts.workspace.ready, counts.rest.ready, counts.rest.no_route, counts.all.total], [1, 1, 1, 9]);
+		assert.deepEqual(dry.pick.sessions.map((r) => r.session), ["r1", "r1:agent-a1"]);
+		assert.ok(!fs.existsSync(path.join(am.home(), "backfill")) && !fs.existsSync(path.join(am.home(), "queue")), "a dry run writes nothing");
+
+		const server = fakeServer(), tools = { server, reader: server };
+		const first = await stage({ env, maxSessions: 2, ...tools });
+		assert.deepEqual([first.action, first.n, first.queued, first.pick.tier, lastStage().queued], ["queued", 1, 2, "repo", true]);
+		assert.equal((await stage({ env, maxSessions: 2, ...tools })).action, "wait", "an unfinished stage holds the next one");
+		assert.equal(await silent(() => main(["--verify"], "b", tools)), 3);
+		await am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		const v1 = await verifyStage(lastStage().manifest, tools);
+		assert.deepEqual(v1.sessions.map((s) => [s.session, s.result, s.link]), [["r1", "ok", "github:acme/app"], ["r1:agent-a1", "ok", "github:acme/app"]]);
+		assert.ok(server.log.every((x) => x.project === "github:acme/app" && x.workspace === "apps" && x.profile === "work"), "tagged and pinned to the rule's profile");
+		assert.equal(await silent(() => main(["--verify"], "b", tools)), 0);
+
+		// The next stages: the remaining repo sessions, then the workspace root, then the rest. Live, refused and unroutable ones wait.
+		const order = [];
+		for (let s; (s = await stage({ env, maxSessions: 2, ...tools })).action === "queued";) {
+			order.push([s.pick.tier, s.pick.sessions.map((r) => r.session)]);
+			await am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		}
+		assert.deepEqual(order, [["repo", ["r2", "r3"]], ["workspace", ["w1"]], ["rest", ["x1"]]]);
+		assert.equal((await verifyStage(lastStage().manifest, tools)).sessions[0].untagged, "no_git_remote");
+		assert.deepEqual(reconcile((await stage({ dryRun: true, env })).rows).all, { total: 9, done: 6, remaining: 1, ready: 0, queued: 0, live: 1, oversized: 0, no_route: 1, refused: 1, stuck: 0 });
+		session("g2", path.join(stores, "gone-too"), 80);
+		assert.equal(backfill({ env }).no_route, 2, "plain backfill leaves them out too");
+
+		// The byte cap holds for every stage: a transcript over it is reported as oversized and goes only by itself, with the flag.
+		const rows = [{ tier: "repo", status: "ready", mtimeMs: 1, size: 30 }, { tier: "repo", status: "ready", mtimeMs: 2, size: 5 }];
+		assert.deepEqual(selectStage(rows, { maxBytes: 20 }).sessions.map((r) => r.size), [5]);
+		assert.deepEqual(selectStage(rows, { maxBytes: 20, oversized: true }).sessions.map((r) => r.size), [30]);
+		assert.deepEqual(selectStage(rows, { maxBytes: 40 }).sessions.map((r) => r.size), [30, 5]);
+	});
+
+	it("staged backfill finishes a stage cut short, places a partly captured session where it already is, and checks every range there", async () => {
+		const { env, repo, session } = stagedStores();
+		const { stage, lastStage, main, verifyStage } = await import("./backfill.mjs");
+		const server = fakeServer(), tools = { server, reader: server }, args = ["--stage", "--client", "claude-code", "--claude-home", env.CLAUDE_CONFIG_DIR];
+		// p1 was partly captured by ordinary capture into personal (no pin recorded); today's rule routes the repo to work.
+		server.routeOf = () => ({ profile: "personal", routed_by: "rule:fake" });
+		const p1 = session("p1", repo, 30);
+		await am.processSession(trigger("claude-code", "p1", p1, repo), { server, runner: keepAllRunner() });
+		fs.appendFileSync(p1, claudeLine("user", "We decided the backfilled tail stays with the session.", { cwd: repo }));
+		fs.utimesSync(p1, Date.now() / 1000 - 30 * 86_400, Date.now() / 1000 - 30 * 86_400);
+		server.routeOf = () => ({ profile: "work", routed_by: "rule:fake" });
+		session("a2", repo, 20);
+		// Queueing cut short (the queue folder cannot be written): the manifest is published, nothing marks it queued, and it exits 1.
+		fs.writeFileSync(path.join(am.home(), "queue"), "");
+		assert.deepEqual([(await stage({ env, maxSessions: 1, ...tools })).action, lastStage().queued, lastStage().manifest.sessions[0].profile], ["queue_failed", false, "personal"]);
+		assert.equal(await silent(() => main(args, "b", tools)), 1);
+		fs.rmSync(path.join(am.home(), "queue"));
+		assert.deepEqual([(await stage({ env, maxSessions: 1, ...tools })).action, lastStage().n, lastStage().queued], ["resumed", 1, true]);
+		await am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		const ranges = Object.keys(readState("p1").ranges);
+		assert.ok(ranges.length === 2 && ranges.every((id) => server.store("personal").manifests.has(id)) && !server.store("work").parts.size, "the whole session in personal");
+		assert.equal(await silent(() => main(["--verify"], "b", tools)), 0);
+		// A staged range missing from the intended profile is an anomaly, whatever the local record says.
+		server.store("personal").manifests.delete(ranges[0]);
+		assert.equal((await verifyStage(lastStage().manifest, tools)).sessions[0].reason, "ranges_not_in:personal:1");
+		server.store("personal").manifests.set(ranges[0], []);
+		// After a rewrite, a retained range of an older epoch that sits only in work splits the session: every range id is checked.
+		const old = readState("p1"), oldId = "claude-code:p1:deadbeefdeadbeef:0-10";
+		old.ranges[oldId] = { start: 0, end: 10, epoch: "deadbeefdeadbeef", status: "consolidated", at: 0 };
+		am.writePrivate(am.statePath("claude-code", "p1"), JSON.stringify(old));
+		server.store("work").manifests.set(oldId, []);
+		assert.equal((await verifyStage(lastStage().manifest, tools)).sessions[0].reason, "ranges_not_in:personal:1");
+		delete old.ranges[oldId];
+		am.writePrivate(am.statePath("claude-code", "p1"), JSON.stringify(old));
+		// A partly captured session whose earlier placement cannot be ruled out is left out of the stage, reported.
+		const p2 = session("p2", repo, 25);
+		await am.processSession(trigger("claude-code", "p2", p2, repo), { server, runner: keepAllRunner() });
+		fs.appendFileSync(p2, claudeLine("user", "More.", { cwd: repo }));
+		fs.utimesSync(p2, Date.now() / 1000 - 25 * 86_400, Date.now() / 1000 - 25 * 86_400);
+		server.complete = false;
+		const next = await stage({ env, maxSessions: 2, ...tools });
+		assert.deepEqual([next.pick, next.unresolved.map((u) => [u.session, u.reason])], [null, [["p2", "placement_incomplete"], ["a2", "placement_incomplete"]]]);
+		// A session with no local state that another device captured into personal goes there, not where today's rule points.
+		server.complete = true;
+		server.store("personal").sessions.set("claude-code:a2", null);
+		assert.deepEqual((await stage({ env, maxSessions: 2, ...tools })).pick.sessions.map((r) => [r.session, r.pin]), [["p2", "work"], ["a2", "personal"]]);
+		const sent = server.log.length;
+		await am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		const to = (id) => [...new Set(server.log.slice(sent).filter((x) => x.session.id === id).map((x) => x.profile))];
+		assert.deepEqual([to("p2"), to("a2")], [["work"], ["personal"]]);
+	});
+
+	it("backfill routes a session whose checkout is gone by the remote it recorded, without its credentials, never by the device default", async () => {
+		const stores = fs.mkdtempSync(path.join(tmp, "remote-")), env = { CLAUDE_CONFIG_DIR: path.join(stores, "claude"), CODEX_HOME: path.join(stores, "codex") };
+		const id = "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0137", gone = path.join(stores, "deleted-worktree");
+		const file = path.join(env.CODEX_HOME, "sessions", "2026", "11", "04", `rollout-2026-11-04T10-00-00-${id}.jsonl`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id, cwd: gone, git: { repository_url: "https://x-access-token:s3cr3t-value@github.com/acme/app.git" } } }) + "\n"
+			+ codexLine("user_message", "We decided to route by the recorded remote."));
+		const { backfill, stage } = await import("./backfill.mjs");
+		assert.equal((await stage({ dryRun: true, env, client: "codex" })).rows[0].remote, "https://github.com/acme/app.git");
+		assert.equal(backfill({ env, client: "codex" }).queued, 1);
+		const queued = fs.readFileSync(path.join(am.home(), "queue", `codex-${id}.json`), "utf8");
+		assert.deepEqual([JSON.parse(queued).remote, queued.includes("s3cr3t")], ["https://github.com/acme/app.git", false]);
+		const server = fakeServer(), asked = [];
+		server.routeOf = (repo) => { asked.push(repo); return repo?.remote ? { profile: "personal", routed_by: "rule:github.com/acme/*" } : { profile: "work", routed_by: "device:main" }; };
+		await am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		assert.deepEqual(asked[0], { remote: "https://github.com/acme/app.git", path: gone });
+		assert.ok(server.log.length && server.log.every((x) => x.profile === "personal" && x.repo.remote === "https://github.com/acme/app.git"));
+		assert.equal(server.store("work").parts.size, 0);
+	});
+
+	it("backfill sends nothing until a routing rule or a pin confirms the route, and keeps a hold through background sweeps", async () => {
+		const { env, repo, ws, session } = stagedStores();
+		const { stage, lastStage, inventory } = await import("./backfill.mjs");
+		const server = fakeServer(), tools = { server, reader: server };
+		session("d1", ws, 30); session("f1", repo, 20); session("q1", repo, 10);
+		const run = () => am.run({ server, runner: keepAllRunner(), debounceMs: 0 });
+		// Only the device default routes the workspace root: held, nothing sent, the trigger settled.
+		server.routeOf = (r) => (r?.path === ws ? { profile: "work", routed_by: "device:main" } : { profile: "work", routed_by: "rule:fake" });
+		await stage({ env, maxSessions: 1, tier: "workspace", ...tools });
+		await run();
+		assert.deepEqual([server.log.length, readState("d1").route_hold.reason], [0, "not_rule_routed:device:main"]);
+		// A SessionStart sweep, or another backfill trigger, does not release the hold; only a live hook of the session would.
+		const d1 = { client: "claude-code", session: "d1", transcript_path: path.join(env.CLAUDE_CONFIG_DIR, "projects", "-p", "d1.jsonl"), cwd: ws, client_home: env.CLAUDE_CONFIG_DIR };
+		assert.equal(am.queueTrigger({ ...d1, event: "sweep" }), true);
+		await run();
+		assert.deepEqual([server.log.length, readState("d1").route_hold?.reason], [0, "not_rule_routed:device:main"]);
+		assert.equal((await inventory({ env })).find((r) => r.session === "d1").status, "no_route");
+		// The session's own live hook looks the route up again: still only the device default, so its history stays held.
+		const live = { ...d1, event: "Stop", at: 0, first_at: 0 };
+		assert.equal((await am.processSession(live, { server, runner: keepAllRunner() })).status, "no_route");
+		assert.equal(server.log.length, 0);
+		// A held sub-agent: a live parent's subagent trigger rechecks too, and releases it once a rule confirms the route.
+		const child = session("d1:agent-c1", ws, 30, path.join(env.CLAUDE_CONFIG_DIR, "projects", "-p", "d1", "subagents", "agent-c1.jsonl"));
+		const sub = { client: "claude-code", session: "d1:agent-c1", transcript_path: child, cwd: ws, client_home: env.CLAUDE_CONFIG_DIR, event: "subagent", at: 0, first_at: 0 };
+		am.writePrivate(am.statePath("claude-code", "d1:agent-c1"), JSON.stringify({ epoch: null, digested_to: 0, consolidated_to: 0, ranges: {}, route_hold: { at: "x", reason: "not_rule_routed:device:main" } }));
+		assert.equal((await am.processSession(sub, { server, runner: keepAllRunner() })).status, "no_route");
+		server.routeOf = () => ({ profile: "personal", routed_by: "rule:ws" });
+		assert.equal((await am.processSession(sub, { server, runner: keepAllRunner() })).status, "done");
+		assert.equal((await am.processSession(live, { server, runner: keepAllRunner() })).status, "done");
+		assert.ok(!readState("d1").route_hold && !readState("d1:agent-c1").route_hold && server.log.length && server.log.every((x) => x.profile === "personal"), "released only to the rule's profile");
+		server.routeOf = (r) => (r?.path === ws ? { profile: "work", routed_by: "device:main" } : { profile: "work", routed_by: "rule:fake" });
+		const before = server.log.length;
+		// A refused route lookup (403) and a permanent routing error (400 route_required) hold too, with the server's reason.
+		const route = server.route;
+		server.route = async () => { throw Object.assign(new Error("HTTP 403"), { status: 403, error: { code: "forbidden", message: "this caller may not use profile 'work'" } }); };
+		await stage({ env, maxSessions: 1, tier: "repo", ...tools, acceptAnomalies: true });
+		await run();
+		assert.deepEqual([server.log.length - before, readState("f1").route_hold.reason], [0, "route_403:forbidden: this caller may not use profile 'work'"]);
+		server.route = async () => { throw Object.assign(new Error("HTTP 400"), { status: 400, error: { code: "route_required", message: "no routing rule or device default matched" } }); };
+		await stage({ env, maxSessions: 1, tier: "repo", ...tools, acceptAnomalies: true });
+		await run();
+		assert.deepEqual([server.log.length - before, readState("q1").route_hold.reason, lastStage().n], [0, "route_400:route_required: no routing rule or device default matched", 3]);
+		assert.equal(await am.run({ server, runner: keepAllRunner(), debounceMs: 0 }).then(() => fs.existsSync(path.join(am.home(), "queue", "claude-code-q1.json"))), false, "a held trigger is settled, not retried forever");
+		server.route = route;
 	});
 });
 

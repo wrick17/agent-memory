@@ -8,7 +8,7 @@ import { EMBED_MODEL, embedStep, embeddingsOn, namespaceOf, SEMANTIC_MS, vectorI
 import { goalMetrics } from "./metrics";
 import { briefRead, candidates, filterIds, fuse, get, inventory, lexicalChannels, markers, type BriefQuery } from "./read";
 export { BRIEF_LIMITS, ME_MERGE_KINDS, MIN_FUSED_SCORE, meMergeable, projectScopes, scopedRulesFirst, type BriefItem, type BriefQuery } from "./read";
-import { captureProjectKey, captureState, ingest, sessionKey, type IngestBatch, type ItemResult } from "./capture";
+import { captureProjectKey, captureSessions, captureState, ingest, sessionKey, type IngestBatch, type ItemResult } from "./capture";
 import { expandLinks, explore, timeline, trace } from "./graph";
 import { board } from "./board";
 import { similarStep } from "./similar";
@@ -960,6 +960,15 @@ export class ProfileStore extends DurableObject<Env> {
 			await this.access(who);
 			this.bind(who);
 			return ok(captureState(this.ctx.storage.sql, rangeIds));
+		} catch (e) { if (e instanceof Fail) return { ok: false, error: e.failure }; throw e; }
+	}
+
+	/** POST /v1/capture/sessions (read scope): each named session's presence here and its stored project link. Read-only. */
+	async captureSessions(who: Who, rangeIds: string[]): Promise<Outcome<ReturnType<typeof captureSessions>>> {
+		try {
+			await this.access(who);
+			this.bind(who);
+			return ok(captureSessions(this.ctx.storage.sql, rangeIds));
 		} catch (e) { if (e instanceof Fail) return { ok: false, error: e.failure }; throw e; }
 	}
 

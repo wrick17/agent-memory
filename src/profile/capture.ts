@@ -290,6 +290,25 @@ function completeRange(sql: SqlStorage, id: string): boolean {
 	} catch { return false; }
 }
 
+/**
+ * For POST /v1/capture/sessions (read scope): whether each named range's session exists in this profile, and the key of the project
+ * its current part_of link points to (project tagging), so a backfill can find a session's placement and check that its project
+ * link was stored, not only sent. Read-only.
+ */
+export function captureSessions(sql: SqlStorage, rangeIds: string[]): Record<string, { held: boolean; project_key: string | null }> {
+	const out: ReturnType<typeof captureSessions> = {};
+	for (const id of rangeIds) {
+		const r = parseRange(id);
+		if (!r || out[`${r.client}:${r.session}`]) continue;
+		const node = sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = ? AND kind = 'session' AND status = 'active'",
+			sessionKey({ client: r.client as IngestBatch["session"]["client"], id: r.session })).toArray()[0];
+		const project = node ? sql.exec<{ key: string }>(`SELECT p.key FROM edges e JOIN nodes p ON p.id = e.dst
+			WHERE e.src = ? AND e.rel = 'part_of' AND e.dst_profile = '' AND e.ended_at IS NULL AND p.kind = 'project' AND p.status = 'active' ORDER BY e.rowid DESC LIMIT 1`, node.id).toArray()[0] : undefined;
+		out[`${r.client}:${r.session}`] = { held: !!node, project_key: project?.key ?? null };
+	}
+	return out;
+}
+
 /** What the server holds for each range, so a client that lost its part files adopts these and digests only the gaps. */
 export function captureState(sql: SqlStorage, rangeIds: string[]): Record<string, { parts: { part_id: string; sha256: string }[]; heuristic: boolean; consolidated: boolean }> {
 	const out: ReturnType<typeof captureState> = {};

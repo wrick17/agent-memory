@@ -275,11 +275,13 @@ function checkEpoch(st, src) {
 	if (!same) st.epoch = st.prefix_hash;
 }
 
-/** Complete JSONL lines from `from` to the last newline, with each line's byte offset. */
-export function readLines(file, from) {
-	const buf = fs.readFileSync(file);
-	const end = buf.lastIndexOf(0x0a) + 1;
-	if (end <= from) return { end: from, lines: [] };
+/** Complete JSONL lines from `from` to the last newline, with each line's byte offset, and the SHA-256 of exactly those bytes. */
+export const readLines = (file, from) => linesOf(fs.readFileSync(file), from);
+
+/** linesOf over bytes already read: from `from` to `to` (a line edge; default the last newline). One read serves the checks and the text. */
+export function linesOf(buf, from, to = buf.lastIndexOf(0x0a) + 1) {
+	const end = to;
+	if (end <= from) return { end: from, lines: [], sha256: null };
 	const lines = [];
 	let pos = from;
 	while (pos < end) {
@@ -288,7 +290,7 @@ export function readLines(file, from) {
 		try { lines.push({ pos, next: nl + 1, obj: JSON.parse(raw) }); } catch { /* a corrupt line is skipped */ }
 		pos = nl + 1;
 	}
-	return { end, lines };
+	return { end, lines, sha256: sha(buf.subarray(from, end)) };
 }
 
 const INJECTED = /^\s*(<environment_context>|<user_instructions>|<INSTRUCTIONS>|# AGENTS\.md instructions|<command-name>|<local-command-stdout>|Caveat: The messages below)/;
@@ -558,7 +560,7 @@ export function subranges(messages, start, end) {
  * regenerated; parts the server already holds are adopted, and only uncovered spans are digested. Returns the parts
  * covering the range, or a status: "stuck" (a 2 KB subrange kept failing) or "unavailable" (no confined runtime).
  */
-export async function consolidate(range, messages, { runner, server, dir, repo }) {
+export async function consolidate(range, messages, { runner, server, dir, repo, profile }) {
 	const partsDir = path.join(dir, `${safeName(range.id)}.parts`);
 	const held = new Map();
 	for (const f of fs.existsSync(partsDir) ? fs.readdirSync(partsDir) : []) {
@@ -567,7 +569,7 @@ export async function consolidate(range, messages, { runner, server, dir, repo }
 		held.set(f.slice(0, -5), { part_id: f.slice(0, -5), body, sha256: sha(body) });
 	}
 	// The server's accepted parts come first; local part files fill only spans the server does not cover.
-	const remote = ((await server.state([range.id], repo))?.[range.id]?.parts ?? []).map((p) => ({ ...p, remote: true }));
+	const remote = ((await server.state([range.id], repo, profile))?.[range.id]?.parts ?? []).map((p) => ({ ...p, remote: true }));
 	const span = (p) => p.part_id.split("-").map(Number);
 	const chosen = [];
 	const free = (a, b) => a >= range.start && b <= range.end && b > a && chosen.every((c) => { const [x, y] = span(c); return b <= x || a >= y; });
@@ -632,7 +634,7 @@ export function httpServer(config) {
 	const post = async (p, body, options = {}) => {
 		const res = await fetch(new URL(p, config.server), { method: "POST", headers: { authorization: `Bearer ${token()}`, "content-type": "application/json" }, body: JSON.stringify(body), ...options });
 		if (!res.ok) {
-			const error = res.status === 400 ? await res.json().then((r) => r?.error ?? null, () => null) : null;
+			const error = res.status === 400 || res.status === 403 ? await res.json().then((r) => r?.error ?? null, () => null) : null;
 			throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, ...(error ? { error } : {}) });
 		}
 		return res.json();
@@ -674,7 +676,9 @@ export function httpServer(config) {
 		},
 		ingest: (batch) => ingest(batch).then((r) => r.results),
 		work: (batch) => post("/v1/ingest", batch, { redirect: "error", signal: AbortSignal.timeout(30_000) }),
-		state: (ids, repo) => post("/v1/capture", { range_ids: ids, ...(repo ? { repo } : {}) }).then((r) => r.ranges),
+		state: (ids, repo, profile) => post("/v1/capture", { range_ids: ids, ...(repo ? { repo } : {}), ...(profile ? { profile } : {}) }).then((r) => r.ranges),
+		/** POST /v1/capture, read-only: where these ranges route ({ profile, routed_by }) and what the routed profile holds of each (ranges). */
+		route: (ids, { repo, profile } = {}) => post("/v1/capture", { range_ids: ids, ...(repo ? { repo } : {}), ...(profile ? { profile } : {}) }),
 		// v2, job token. The server routes land with their modules: status with status.mjs, evalRun with eval.mjs.
 		/** POST /v1/status: this device's content-free capture report. */
 		status: (body) => post("/v1/status", body, { redirect: "error", signal: AbortSignal.timeout(30_000) }),
@@ -755,6 +759,12 @@ export function readServer(config = loadConfig()) {
 		},
 		/** POST /v1/facts: { repo: { remote, path }, repo_key, mode?: "inject" | "held" } → { profile, routed_by, repo_key, facts, block }. */
 		facts: async (body, { timeoutMs = 30_000 } = {}) => send(new URL("/v1/facts", config.server), { body, timeoutMs }),
+		/**
+		 * POST /v1/capture/sessions, read scope: { range_ids (1 to 64), profile? } → { profiles: { <profile>: { "<client>:<session>":
+		 * { held, project_key } } }, complete }, for the profiles this token may read (or the one named). Backfill verification and
+		 * retry placement (backfill.mjs).
+		 */
+		captureSessions: async (body, { timeoutMs = 30_000 } = {}) => send(new URL("/v1/capture/sessions", config.server), { body, timeoutMs }),
 		/** POST /v1/brief: { repo: { remote, path }, repo_key, client, cwd } → { profile, routed_by, text, items } (facts-inject.mjs). */
 		brief: async (body, { timeoutMs = 30_000 } = {}) => send(new URL("/v1/brief", config.server), { body, timeoutMs }),
 	};
@@ -776,6 +786,11 @@ function spool(batch) {
  * That is a decision, not an outage: it is never spooled or retried, and the session's local text is not kept for it.
  */
 const refusedBy = (e) => e?.status === 403;
+/** A refused range's record: the status code, and the server's error code and message when it sent one (never a token; redacted, 160 characters). */
+export const refusal = (e) => {
+	const why = [e?.error?.code, e?.error?.message].filter((x) => typeof x === "string" && x).join(": ");
+	return { status: "refused", reason: `http_${e?.status}`, ...(why ? { detail: redact(why).slice(0, 160) } : {}) };
+};
 
 async function replaySpool(server) {
 	const dir = path.join(home(), "spool");
@@ -853,13 +868,15 @@ export function captureSummary({ ids = false, now = Date.now() } = {}) {
  * backfill.mjs). The trigger is linked, never renamed, into place, so a trigger a hook writes meanwhile is kept.
  * Returns whether this call queued it.
  */
-export function queueTrigger({ client, session, transcript_path, cwd = null, client_home = null, event, ended = false }, { now = Date.now(), debounceMs = 0 } = {}) {
+export function queueTrigger({ client, session, transcript_path, cwd = null, client_home = null, event, ended = false, remote = null, profile = null }, { now = Date.now(), debounceMs = 0 } = {}) {
 	if (!CLIENTS.has(client) || typeof session !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(session) || typeof transcript_path !== "string") return false;
 	const qdir = path.join(home(), "queue"), name = `${client}-${safeName(session)}.json`;
 	if (fs.existsSync(path.join(qdir, name)) || fs.existsSync(path.join(claimDir(), name))) return false;
 	const tmp = path.join(qdir, `.${name}.${randomBytes(4).toString("hex")}.sweep`);
 	writePrivate(tmp, JSON.stringify({ client, session, gen: randomBytes(6).toString("hex"), event, transcript_path, cwd: cwd ?? null, client_home: client_home ?? null,
-		turn_id: null, at: now - debounceMs, first_at: now - debounceMs, ...(ended === true ? { ended: true } : {}) }));
+		turn_id: null, at: now - debounceMs, first_at: now - debounceMs, ...(ended === true ? { ended: true } : {}),
+		// Backfill only: the remote recorded when the session ran, and a profile the owner confirmed for it.
+		...(typeof remote === "string" && remote ? { remote } : {}), ...(typeof profile === "string" && profile ? { profile } : {}) }));
 	let queuedNow = true;
 	try { fs.linkSync(tmp, path.join(qdir, name)); } catch { queuedNow = false; }
 	fs.rmSync(tmp, { force: true });
@@ -914,16 +931,45 @@ export async function processSession(t, { server, runner, now = Date.now() }) {
 	const st = readJson(file, { epoch: null, digested_to: 0, consolidated_to: 0, ranges: {}, pending_source_since: null });
 	const save = () => writePrivate(file, JSON.stringify(st));
 	const pendingDir = path.join(home(), "pending");
-	const repo = repoOf(t.cwd);
+	// A checkout that is gone routes by the remote recorded when the session ran (backfill passes it), with the path it ran in.
+	const repo = repoOf(t.cwd) ?? (typeof t.remote === "string" && t.remote && typeof t.cwd === "string" ? { remote: safeRemote(t.remote), path: t.cwd } : null);
+	// Backfill and refused-range retries never land on the device default: a profile the owner confirmed, else the profile a routing
+	// rule picks for the recorded repo, pinned on every upload and state lookup of the ranges they create.
+	// A retry trigger (run --retry-refused) consolidates only the ranges it prepared and reconciles the cursor; a new tail is left to
+	// ordinary capture, so nothing past those ranges goes to the retry's profile.
+	const backfilled = t.event === "backfill" || t.event === "retry_refused", retryOnly = t.event === "retry_refused";
+	// A held session's own hooks (and a live parent's sub-agent trigger) look the route up again like a backfill; only a rule or a
+	// pin releases the hold, so its history never reaches the device default. The sweep never releases it.
+	const background = t.event === "sweep", guarded = backfilled || !!st.route_hold;
+	let pin = typeof t.profile === "string" && PROFILE_RE.test(t.profile) && t.profile !== "me" ? t.profile : null;
+	const quiet = (status, reason) => ({ status, ...(reason ? { reason } : {}), digested_to: st.digested_to, consolidated_to: st.consolidated_to, outcomes: {} });
+	const hold = (reason) => {
+		st.route_hold = { at: new Date(now).toISOString(), reason: String(reason).slice(0, 200) };
+		save();
+		return quiet("no_route", st.route_hold.reason);
+	};
+	if (st.route_hold && !pin && background) return quiet("no_route", st.route_hold.reason);
+	if (guarded && !pin) {
+		if (!repo) return hold("no_route");
+		let r;
+		try { r = await server.route([`${t.client}:${t.session}:00000000:0-1`], { repo }); } catch (e) {
+			// A refusal or a permanent routing error (400 route_required) settles as a hold with the server's reason; an outage retries.
+			if (e?.status === 403 || e?.status === 400) return hold(`route_${e.status}:${refusal(e).detail ?? "unknown"}`);
+			return quiet("offline");
+		}
+		if (typeof r?.routed_by !== "string" || !r.routed_by.startsWith("rule:") || !PROFILE_RE.test(r.profile ?? "")) return hold(`not_rule_routed:${r?.routed_by ?? "unknown"}`);
+		pin = r.profile;
+	}
+	delete st.route_hold;
 	// project and workspace are optional batch fields (project tagging); an older server refuses them, so deploy the Worker first.
-	const where = { ...(repo ? { repo } : {}), ...(await placeOf(t.cwd, repo?.remote, loadConfig().capture.workspaces).catch(() => ({}))) };
+	const where = { ...(repo ? { repo } : {}), ...(await placeOf(t.cwd, repo?.remote, loadConfig().capture.workspaces).catch(() => ({}))), ...(pin ? { profile: pin } : {}) }, whereAll = where;
 	// Sticky once a SessionEnd trigger is handled. files are hashes of the distinct edited paths, kept here only for the count.
 	if (t.ended === true || t.event === "SessionEnd") st.ended = true;
 	// v2 session fields are sent only when set, so a session with neither sends a v1 body.
 	const sessionOf = () => ({ client: t.client, id: t.session, ...(st.ended ? { ended: true } : {}), ...(st.files?.length ? { files_changed: Math.min(st.files.length, FILES_MAX) } : {}) });
 	const tally = { refused: 0, digestAt: null, version: null };
-	const src = findTranscript(t);
-	if (!src) {
+	const src = retryOnly ? null : findTranscript(t);
+	if (retryOnly) { /* no new range: the prepared ranges below only */ } else if (!src) {
 		st.pending_source_since ??= now;
 		// Settled as source_missing, for a session never read here: a Codex session whose hooks never named a transcript is ephemeral
 		// (no rollout, no thread row, no history anywhere); a Claude Code session that ended with no transcript on disk was not persisted
@@ -941,10 +987,10 @@ export async function processSession(t, { server, runner, now = Date.now() }) {
 		delete st.source_missing;
 		st.subagent ??= isSubagent(t.client, t.session, src);
 		// What a SessionStart sweep needs to queue this session again: the found transcript and the hook's routing input.
-		st.source = { client: t.client, session: t.session, transcript_path: src, cwd: t.cwd ?? null, client_home: t.client_home ?? null };
+		st.source = { client: t.client, session: t.session, transcript_path: src, cwd: t.cwd ?? null, client_home: t.client_home ?? null, ...(repo?.remote ? { remote: repo.remote } : {}) };
 		checkEpoch(st, src);
 		const epoch = st.epoch;
-		const { end, lines } = readLines(src, st.digested_to);
+		const { end, lines, sha256: spanHash } = readLines(src, st.digested_to);
 		if (end > st.digested_to) {
 			const messages = extract(t.client, lines, { subagent: st.subagent === true });
 			tally.version = versionOf(t.client, lines);
@@ -955,7 +1001,8 @@ export async function processSession(t, { server, runner, now = Date.now() }) {
 			if (files.size) st.files = [...files];
 			const id = `${t.client}:${t.session}:${epoch}:${st.digested_to}-${end}`;
 			writePrivate(path.join(pendingDir, `${safeName(id)}.txt`), JSON.stringify(messages));
-			st.ranges[id] = { start: st.digested_to, end, epoch, status: "pending", at: now };
+			// sha256: the range's exact bytes, so a later re-capture (run --retry-refused) can prove it reads the same text.
+			st.ranges[id] = { start: st.digested_to, end, epoch, status: "pending", at: now, sha256: spanHash, ...(pin ? { profile: pin } : {}) };
 			const body = JSON.stringify(heuristicDigest(messages));
 			const batch = { session: sessionOf(), ...where, digests: [{ range_id: id, capture_status: "heuristic", part_id: "-", sha256: sha(body), body }], manifests: [] };
 			// The heuristic digest is best effort and never counts as captured: a refusal is recorded, a network failure spools.
@@ -966,16 +1013,17 @@ export async function processSession(t, { server, runner, now = Date.now() }) {
 				st.digested_to = end;
 				if (st.ended) st.ended_sent = true;
 			} catch (e) {
-				if (refusedBy(e)) { Object.assign(st.ranges[id], { status: "refused", reason: `http_${e.status}` }); tally.refused++; }
+				if (refusedBy(e)) { Object.assign(st.ranges[id], refusal(e)); tally.refused++; }
 				if (refusedBy(e) || spool(batch)) { st.digested_to = end; if (st.ended) st.ended_sent = true; }
 			}
 		}
 		save();
 		// A Claude parent's sub-agents are captured as their own sessions, `<parent>:agent-<id>`, queued here when behind.
-		if (t.client === "claude-code" && !st.subagent) try { queueSubagents(t, src, st.ended === true, now); } catch { /* best effort: the next run retries */ }
+		// Backfill lists sub-agent transcripts as sessions of their own (staged, counted and checked there), so it queues none here.
+		if (t.client === "claude-code" && !st.subagent && !backfilled) try { queueSubagents(t, src, st.ended === true, now); } catch { /* best effort: the next run retries */ }
 	}
 	// A SessionEnd with nothing new to digest (its Stop already sent the tail) still reports the end, in a batch with no items.
-	if (st.ended && !st.ended_sent && st.digested_to > 0) {
+	if (!retryOnly && st.ended && !st.ended_sent && st.digested_to > 0) {
 		const batch = { session: sessionOf(), ...where, digests: [], manifests: [] };
 		try { await server.ingest(batch); st.ended_sent = true; } catch (e) {
 			if (refusedBy(e)) tally.refused++;
@@ -992,39 +1040,37 @@ export async function processSession(t, { server, runner, now = Date.now() }) {
 			if (r?.completed) (await import("./facts-synth.mjs")).reconcileCompleted(config);
 		} catch { /* retried later */ }
 	}
-	// consolidated_to moves over contiguous consolidated ranges of the current epoch only.
-	const advance = () => {
-		for (const r of Object.values(st.ranges).filter((x) => x.epoch === st.epoch).sort((a, b) => a.start - b.start)) {
-			if (r.start === st.consolidated_to && r.status === "consolidated") st.consolidated_to = r.end;
-		}
-	};
+	const advance = () => advanceConsolidated(st);
 	const cleanup = (id) => {
 		fs.rmSync(path.join(pendingDir, `${safeName(id)}.txt`), { force: true });
 		fs.rmSync(path.join(pendingDir, `${safeName(id)}.parts`), { recursive: true, force: true });
 	};
 	const outcomes = {};
 	// Refused ranges keep no local text; they settle like acknowledged ones and are never sent again.
-	const refuse = (id, r, e) => { r.status = "refused"; r.reason = `http_${e.status}`; cleanup(id); outcomes[id] = "refused"; tally.refused++; };
+	const refuse = (id, r, e) => { Object.assign(r, refusal(e)); cleanup(id); outcomes[id] = "refused"; tally.refused++; };
 	for (const [id, r] of Object.entries(st.ranges)) {
 		// Acknowledged earlier; a crash may have left its local copies behind.
 		if (r.status === "consolidated") { cleanup(id); continue; }
 		if (r.status === "refused") { cleanup(id); outcomes[id] = "refused"; continue; }
+		if (retryOnly && !r.retried) continue;
 		// Re-redacted: text kept by an older client was redacted with fewer patterns, and literals, prompt and check all read it.
 		const messages = readJson(path.join(pendingDir, `${safeName(id)}.txt`), null)?.map((m) => ({ ...m, text: redact(m.text) })) ?? null;
 		if (!messages) {
 			// The text is gone. If the server already holds the range's manifest (a crash before the acknowledgement was saved),
 			// adopt it; otherwise the range is stuck. Nothing is invented.
 			let held;
-			try { held = (await server.state([id], repo))?.[id]; } catch (e) { if (refusedBy(e)) refuse(id, r, e); else outcomes[id] = "offline"; continue; }
+			try { held = (await server.state([id], repo, typeof r.profile === "string" ? r.profile : pin ?? undefined))?.[id]; } catch (e) { if (refusedBy(e)) refuse(id, r, e); else outcomes[id] = "offline"; continue; }
 			if (held?.consolidated) { r.status = "consolidated"; delete r.reason; outcomes[id] = "consolidated"; continue; }
 			Object.assign(r, { status: "stuck", reason: "pending_text_missing", digest_rev: DIGEST_REV }); outcomes[id] = "stuck";
 			continue;
 		}
 		let result;
-		try { result = await consolidate({ id, start: r.start, end: r.end }, messages, { runner, server, dir: pendingDir, repo }); } catch (e) { if (refusedBy(e)) refuse(id, r, e); else outcomes[id] = "offline"; continue; }
+		try { result = await consolidate({ id, start: r.start, end: r.end }, messages, { runner, server, dir: pendingDir, repo, profile: typeof r.profile === "string" ? r.profile : pin ?? undefined }); } catch (e) { if (refusedBy(e)) refuse(id, r, e); else outcomes[id] = "offline"; continue; }
 		if (result.status !== "ready") { Object.assign(r, { status: result.status === "stuck" ? "stuck" : "pending", reason: result.reason ?? result.status, digest_rev: DIGEST_REV }); outcomes[id] = r.status; continue; }
 		try {
 			const session = sessionOf();
+			// A range re-captured after a refusal (run --retry-refused) goes to the profile its route check pinned.
+			const where = { ...whereAll, ...(typeof r.profile === "string" ? { profile: r.profile } : {}) };
 			const fresh = result.parts.filter((p) => !p.remote);
 			// The server caps one batch at LIMITS.digests (src/api.ts ingestSchema); a rerun adopts parts an earlier batch stored.
 			let refusedPart = false;
@@ -1048,8 +1094,15 @@ export async function processSession(t, { server, runner, now = Date.now() }) {
 	advance();
 	save();
 	noteCapture(t.client, tally);
-	const missing = !src && (st.source_missing ? "source_missing_settled" : "source_missing");
+	const missing = !retryOnly && !src && (st.source_missing ? "source_missing_settled" : "source_missing");
 	return { status: missing || "done", ...(missing && st.source_missing ? { reason: st.source_missing.reason } : {}), digested_to: st.digested_to, consolidated_to: st.consolidated_to, outcomes };
+}
+
+/** consolidated_to moves over contiguous consolidated ranges of the current epoch only. */
+export function advanceConsolidated(st) {
+	for (const r of Object.values(st.ranges ?? {}).filter((x) => x.epoch === st.epoch).sort((a, b) => a.start - b.start)) {
+		if (r.start === st.consolidated_to && r.status === "consolidated") st.consolidated_to = r.end;
+	}
 }
 
 /** One JSON line per capture event in logs/capture.log (mode 600): the event, client, session id and a reason code only. */
@@ -1157,6 +1210,8 @@ function sweep(now, debounceMs) {
 		const st = readJson(path.join(home(), "state", client, f), null), s = st?.source;
 		// A state written before sources were kept has none; that session is recovered only by its own next trigger.
 		if (s?.client !== client || typeof s.session !== "string" || typeof s.transcript_path !== "string") continue;
+		// A backfilled session held for want of a confirmed route waits for the owner, not for the sweep.
+		if (st.route_hold) continue;
 		let size;
 		try { size = fs.statSync(s.transcript_path).size; } catch { continue; }
 		// Same size and same checked prefix is current; a changed prefix is queued so processSession starts the new epoch.
@@ -1211,7 +1266,8 @@ async function drain({ server, runner, clock, sleep, debounceMs, trigger }, resu
 			// DIGEST_REV changes (the sweep), so its trigger settles; its pending text and range state stay for that retry.
 			const settled = r.status === "done" && Object.values(r.outcomes).every((o) => o === "consolidated" || o === "refused" || o === "stuck");
 			// A session settled as source_missing (ephemeral, or no source after 7 days) is removed from the queue; its state keeps the reason.
-			if (settled || r.status === "source_missing_settled") fs.rmSync(claimed, { force: true });
+			// A backfilled session with no confirmed route is held (state route_hold) until the owner names its profile.
+			if (settled || r.status === "source_missing_settled" || r.status === "no_route") fs.rmSync(claimed, { force: true });
 			else unclaim(claimed, path.join(qdir, f));
 		}
 		return { progressed, wait };
@@ -1316,9 +1372,9 @@ export const hookEvents = (config = loadConfig(), client) => [...new Set(["Stop"
  * Each drain leases every batch profile again, whatever its previous lease in this run did, and keeps leasing a profile while
  * its leases settle items cleanly, so a run lives until learning is exhausted and no trigger is left.
  */
-export async function run({ server, runner, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), debounceMs = loadConfig().debounce_ms ?? DEBOUNCE_MS, trigger = "hook" } = {}) {
+export async function run({ server, runner, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), debounceMs = loadConfig().debounce_ms ?? DEBOUNCE_MS, trigger = "hook", retryRefused } = {}) {
 	process.on("SIGTERM", stopRun).on("SIGINT", stopRun);
-	try { return await runLocked({ server, runner, clock, sleep, debounceMs, trigger }); } finally { process.off("SIGTERM", stopRun).off("SIGINT", stopRun); }
+	try { return await runLocked({ server, runner, clock, sleep, debounceMs, trigger, retryRefused }); } finally { process.off("SIGTERM", stopRun).off("SIGINT", stopRun); }
 }
 
 /**
@@ -1403,12 +1459,17 @@ async function stopOrphanGroups(dir) {
 	}
 }
 
-async function runLocked({ server, runner, clock, sleep, debounceMs, trigger }) {
+async function runLocked({ server, runner, clock, sleep, debounceMs, trigger, retryRefused }) {
 	const results = {};
 	let last = null, idle = null;
 	while (!stopping && takeLock()) {
 		try {
 			await sweepRunnerDirs();
+			// run --retry-refused (#140): under the lock, rebuild refused ranges as pending and queue their sessions for this drain.
+			if (retryRefused && !results.retry) {
+				server ??= httpServer(loadConfig());
+				results.retry = await (await import("./backfill.mjs")).prepareRefused(server, { ...retryRefused, now: clock() });
+			}
 			if (trigger === "scheduled" && !last) {
 				const config = loadConfig(), qdir = path.join(home(), "queue"), spoolDir = path.join(home(), "spool");
 				const spooled = fs.existsSync(spoolDir) && fs.readdirSync(spoolDir).some((f) => f.endsWith(".json"));
@@ -2035,8 +2096,8 @@ export function install({ server = "https://memory.wrick17.com", platform = proc
 
 // ---------- CLI ----------
 
-export const USAGE = "usage: agent-memory hook <claude-code|codex> | run [--scheduled] | install | eval --cases FILE --profile P [--channels lexical|vector|hybrid] [--k N] [--out FILE] [--write-baseline FILE] | eval export-candidates --profile P --out FILE | replay [--list] [--session ID] [--port N]"
-	+ " | backfill [--client claude-code|codex] [--since 30d] | link-projects [--dry-run] [--limit N] [--confirm-backup] | doctor | status [--json] | corpus-upload (--db FILE … | --git CHECKOUT[,…] …): run `agent-memory <command> --help` for its options\n";
+export const USAGE = "usage: agent-memory hook <claude-code|codex> | run [--scheduled] | run --retry-refused [--dry-run] | install | eval --cases FILE --profile P [--channels lexical|vector|hybrid] [--k N] [--out FILE] [--write-baseline FILE] | eval export-candidates --profile P --out FILE | replay [--list] [--session ID] [--port N]"
+	+ " | backfill [--client claude-code|codex] [--since 30d] | backfill --dry-run|--stage|--verify | link-projects [--dry-run] [--limit N] [--confirm-backup] | doctor | status [--json] | corpus-upload (--db FILE … | --git CHECKOUT[,…] …): run `agent-memory <command> --help` for its options\n";
 
 /** v2 commands: each module's main(argv, prog) resolves to the exit code. replay keeps its own branch below. */
 const COMMANDS = { eval: "./eval.mjs", backfill: "./backfill.mjs", doctor: "./doctor.mjs", "link-projects": "./link-projects.mjs" };
@@ -2113,6 +2174,8 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
 			try { hook(arg, input); } catch { /* never block the client */ }
 			process.exit(0);
 		});
+	} else if (cmd === "run" && process.argv.includes("--retry-refused")) {
+		import("./backfill.mjs").then((m) => m.retryMain(process.argv.slice(3))).then((code) => process.exit(code), (e) => { process.stderr.write(`${e.message}\n`); process.exit(1); });
 	} else if (cmd === "run") {
 		const trigger = process.argv.slice(3).includes("--scheduled") ? "scheduled" : "hook";
 		run({ trigger }).then((r) => { writePrivate(path.join(home(), "last-run.json"), JSON.stringify({ at: new Date().toISOString(), status: r.status, runtime: r.runtime ?? null, ...(trigger === "scheduled" ? { trigger } : {}) })); }, () => process.exit(1));
