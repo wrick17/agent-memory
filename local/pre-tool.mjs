@@ -207,17 +207,22 @@ export async function toolContext(client, h, target, o) {
 	if (o.config?.tool_context?.enabled !== true || !target.keyword || typeof h?.session_id !== "string" || !SESSION.test(h.session_id)) return null;
 	const { routedRecall, recallText } = await import("./inject.mjs");
 	const max = o.config.tool_context.max_tokens;
-	// The checkout the call works in: an absolute edited file's folder, or the shell call's directory after any leading `cd`.
-	const dir = target.kind === "edit" ? (path.isAbsolute(target.file) ? path.dirname(target.file) : h.cwd) : target.parsed?.dir;
+	// The checkout the call works in: the edited file's folder (a relative path resolved against the hook's cwd, so a nested repo's
+	// file routes by that repo), or the shell call's directory after any leading `cd`.
+	const file = target.kind === "edit" ? (path.isAbsolute(target.file) ? target.file : typeof h.cwd === "string" && path.isAbsolute(h.cwd) ? path.resolve(h.cwd, target.file) : null) : null;
+	const dir = target.kind === "edit" ? file && path.dirname(file) : target.parsed?.dir;
 	if (!dir) return null;
 	const r = await routedRecall({ cwd: dir, keyword: target.keyword, maxTokens: max, deadline: o.deadline, config: o.config, read: o.read, signal: o.signal });
 	if (!r) return null;
 	return async () => {
-		// Claim, in order, the records that would fit; recallText then lays out exactly the claimed ones.
-		const fits = recallText(r.reply, max)?.records ?? [];
-		const won = new Set();
-		for (const rec of fits) if (typeof rec?.memory_id === "string" && await claim(client, h.session_id, rec)) won.add(rec);
-		return won.size ? recallText({ results: fits.filter((x) => won.has(x)) }, max)?.text ?? null : null;
+		// In order, each record that still fits beside those already won is claimed; one this session already had is skipped, so it
+		// never takes the room of a record not yet seen. recallText then lays out exactly the won ones.
+		const won = [];
+		for (const rec of Array.isArray(r.reply?.results) ? r.reply.results : []) {
+			if (typeof rec?.memory_id !== "string" || (recallText({ results: [...won, rec] }, max)?.records.length ?? 0) <= won.length) continue;
+			if (await claim(client, h.session_id, rec)) won.push(rec);
+		}
+		return won.length ? recallText({ results: won }, max)?.text ?? null : null;
 	};
 }
 

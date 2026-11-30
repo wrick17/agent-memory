@@ -2851,6 +2851,26 @@ describe("learning hooks (#176 to #179)", () => {
 		assert.equal(pending().length, 1, "once queued, a repeat is not queued again");
 	});
 
+	it("routes a relative edit path by the edited file's own checkout, so a nested repo gets its own records", async () => {
+		const pre = await import("./pre-tool.mjs");
+		const parent = checkout(), nested = path.join(parent, "nested"), seen = [];
+		spawnSync("git", ["init", "-q", nested]);
+		spawnSync("git", ["-C", nested, "remote", "add", "origin", "git@github.com:o/nested.git"]);
+		await pre.preToolUse("codex", hookJson({ hook_event_name: "PreToolUse", cwd: parent, tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Update File: nested/a.mjs\n" } }),
+			{ config: cfg({ tool_context: { enabled: true } }), read: reader({ seen }) });
+		assert.deepEqual([seen[0][1].repo.path, seen[0][1].repo_key], [fs.realpathSync(nested), "github.com/o/nested"]);
+	});
+
+	it("skips records this session already had while choosing what fits, so a shorter unseen record still comes", async () => {
+		const pre = await import("./pre-tool.mjs");
+		const dir = checkout(), config = cfg({ tool_context: { enabled: true } });
+		const read = reader({ recall: { read_set: ["personal", "me"], results: [record("m-long", `Long rule ${"x".repeat(600)}`), record("m-short", "Short rule.")] } });
+		assert.match(JSON.parse(await pre.preToolUse("claude-code", bash("git status", dir, "fill"), { config, read })).hookSpecificOutput.additionalContext, /m-long/);
+		const second = JSON.parse(await pre.preToolUse("claude-code", bash("git status", dir, "fill"), { config, read })).hookSpecificOutput.additionalContext;
+		assert.match(second, /m-short: Short rule\./);
+		assert.ok(!second.includes("m-long"), "an already-added record is not repeated");
+	});
+
 	it("keeps a queued correction the server refuses with idempotency_mismatch (an account restore in progress)", async () => {
 		const cor = await import("./corrections.mjs");
 		const dir = path.join(am.home(), "corrections", "pending");
