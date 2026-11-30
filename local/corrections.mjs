@@ -86,7 +86,9 @@ export async function saveCorrections(client, input, { config, start = Date.now(
 		const file = sessionFile(client, h.session_id);
 		let kept = [];
 		try { kept = JSON.parse(await fs.promises.readFile(file, "utf8"))?.items ?? []; } catch { /* first correction */ }
-		const fresh = found.filter((t) => !kept.some((k) => k.text === t));
+		// Upload dedup counts only corrections whose upload was queued; one that could not be queued (no checkout in time) is tried again
+		// when a prompt repeats it. The re-add after compaction reads every item, queued or not. An item from before `queued` was kept counts as queued.
+		const fresh = found.filter((t) => !kept.some((k) => k.text === t && k.queued !== false));
 		if (!fresh.length) return null;
 		const { checkoutOf } = await import("./facts-inject.mjs");
 		const checkout = await checkoutOf(h.cwd, start + CORRECTIONS.timeout_ms, stop.signal);
@@ -94,8 +96,9 @@ export async function saveCorrections(client, input, { config, start = Date.now(
 			const body = { session: { client, id: h.session_id }, repo: { remote: checkout.remote, path: checkout.path }, ...(checkout.key ? { repo_key: checkout.key } : {}), corrections: fresh };
 			await writeAsync(path.join(pendingDir(), `${Date.now()}-${sha(JSON.stringify(body)).slice(0, 12)}.json`), JSON.stringify(body));
 		}
-		// Seen only after the upload is queued, so a crash in between sends again (the server saves each correction once) rather than never.
-		await writeAsync(file, JSON.stringify({ at: new Date().toISOString(), items: [...kept, ...fresh.map((text) => ({ text, at: new Date().toISOString() }))].slice(-LIMITS.perSession) }));
+		// Marked queued only after the upload is written, so a crash in between sends again (the server saves each correction once) rather than never.
+		const at = new Date().toISOString();
+		await writeAsync(file, JSON.stringify({ at, items: [...kept.filter((k) => !fresh.includes(k.text)), ...fresh.map((text) => ({ text, at, queued: !!checkout }))].slice(-LIMITS.perSession) }));
 		if (checkout && !(await drainerRunningAsync())) spawnDetached(["send-corrections"]);
 	} catch { /* never block the prompt */ } finally {
 		stop.abort();

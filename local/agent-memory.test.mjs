@@ -2829,6 +2829,24 @@ describe("learning hooks (#176 to #179)", () => {
 		assert.deepEqual(fs.readdirSync(path.join(am.home(), "corrections", "pending")), []);
 	});
 
+	it("queues a correction on its next submission when the first one ran out of time before the checkout was known", async () => {
+		const cor = await import("./corrections.mjs");
+		const job = path.join(am.home(), "job-token"), dir = checkout(), config = cfg({ token_file: job, corrections: { enabled: true } });
+		am.writePrivate(job, "job-secret\n");
+		am.writePrivate(path.join(am.home(), "corrections", "send.lock"), "");
+		const input = hookJson({ hook_event_name: "UserPromptSubmit", cwd: dir, prompt: "No, use uv instead of pip." });
+		const pendingDir = path.join(am.home(), "corrections", "pending"), pending = () => (fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir) : []);
+		// The deadline has already passed: no checkout, so nothing is queued, but the correction is kept for the re-add after compaction.
+		await cor.saveCorrections("claude-code", input, { config, start: Date.now() - 10_000 });
+		assert.deepEqual(pending(), []);
+		assert.match(await cor.correctionsContext("claude-code", hookJson({ hook_event_name: "SessionStart", source: "compact", cwd: dir }), { config }), /- No, use uv instead of pip\.$/);
+		await cor.saveCorrections("claude-code", input, { config });
+		assert.equal(pending().length, 1, "the repeat is queued");
+		assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pendingDir, pending()[0]), "utf8")).corrections, ["No, use uv instead of pip."]);
+		await cor.saveCorrections("claude-code", input, { config });
+		assert.equal(pending().length, 1, "once queued, a repeat is not queued again");
+	});
+
 	it("keeps a queued correction the server refuses with idempotency_mismatch (an account restore in progress)", async () => {
 		const cor = await import("./corrections.mjs");
 		const dir = path.join(am.home(), "corrections", "pending");
