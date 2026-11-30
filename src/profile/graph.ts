@@ -3,6 +3,7 @@ import { importDelivery, POLICY_ATTRS_SQL, type ImportDelivery } from "../domain
 // work budget and says where it stopped. An endpoint that is not a node of this profile comes back as a foreign id: only the
 // Worker may follow it, and only into profiles the caller named and may read.
 import { normalizeName, normalizeScope } from "../domain/ids";
+import { keyedNode } from "./extract";
 import { Fail, type NodeKind, type RELATIONS } from "../domain/types";
 
 type Rel = (typeof RELATIONS)[number];
@@ -137,8 +138,10 @@ function resolve(sql: SqlStorage, ref: NodeRef): string {
 		if (sql.exec("SELECT 1 FROM nodes WHERE id = ? AND status IN ('incoming','moving')", ref.id).toArray().length) throw Fail.of("not_found", `no node matches '${ref.id}'`);
 		return ref.id;
 	}
+	// A key reads as record_knowledge writes it (#138): the exact node first, else an active one under another casing; in flight is no start.
+	const keyed = "key" in ref ? keyedNode(sql, ref.key) : undefined;
 	const rows = "key" in ref
-		? sql.exec<{ id: string; status: string }>("SELECT id, status FROM nodes WHERE key = ? AND key IS NOT NULL AND status NOT IN ('moved','moving','incoming')", ref.key).toArray()
+		? (keyed && !["moving", "incoming"].includes(keyed.status) ? [keyed] : [])
 		: sql.exec<{ id: string; status: string }>(`SELECT id, status FROM nodes WHERE norm_name = ? AND status NOT IN ('moved','moving','incoming')${ref.kind ? " AND kind = ?" : ""}${ref.scope !== undefined ? " AND scope = ?" : ""} ORDER BY rowid LIMIT 20`,
 			normalizeName(ref.name), ...(ref.kind ? [ref.kind] : []), ...(ref.scope !== undefined ? [normalizeScope(ref.scope)] : [])).toArray();
 	const active = rows.filter((r) => r.status === "active");

@@ -477,11 +477,13 @@ describe("capture project tagging", () => {
 	it("links only an active project node, preferring the exact-case key, never an older retired fixture", async () => {
 		const c = await contextFor();
 		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:Eureka/App", name: "Synthetic fixture" }] });
-		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:EUREKA/APP", name: "Eureka upper" }] });
 		await inProfile("test", (sql) => sql.exec("UPDATE nodes SET status = 'retired' WHERE key = 'github:Eureka/App'"));
+		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:EUREKA/APP", name: "Eureka upper" }] });
 		const { token } = await deviceToken("capture-tag-active", ["ingest"], ["test"], "test");
 		await post(token, "/v1/ingest", { session: { client: "codex", id: "thr_eur1" }, project: "github:eureka/app", digests: [heuristic("thr_eur1", 0)] });
-		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:eureka/app", name: "Eureka" }] });
+		// record_knowledge now matches the active casing (#138), so the exact-case node is legacy state: seeded, then given its key.
+		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:eureka/app-seed", name: "Eureka" }] });
+		await inProfile("test", (sql) => sql.exec("UPDATE nodes SET key = 'github:eureka/app' WHERE key = 'github:eureka/app-seed'"));
 		await post(token, "/v1/ingest", { session: { client: "codex", id: "thr_eur2" }, project: "github:eureka/app", digests: [heuristic("thr_eur2", 0)] });
 		await inProfile("test", (sql) => {
 			const rows = listSessions(sql, { limit: 100 }).rows;

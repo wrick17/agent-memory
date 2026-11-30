@@ -169,6 +169,84 @@ describe("record_knowledge", () => {
 			.toMatchObject({ action: "created", profile: "me" });
 	});
 
+	it("matches a GitHub project key in another casing instead of creating a second project node (#138)", async () => {
+		const c = await contextFor(), tag = crypto.randomUUID().slice(0, 8), key = `github:acme-${tag}/repo`;
+		const first = await call<{ nodes: { id: string; action: string }[] }>(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key, name: `repo ${tag}` }] });
+		const mixed = await call<{ nodes: { id: string; action: string }[] }>(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: `github:Acme-${tag}/Repo`, name: `Repo ${tag}` }, { kind: "component", name: `Parser ${tag}` }],
+			edges: [{ from: { ref: 1 }, rel: "part_of", to: { kind: "project", key: `github:ACME-${tag}/REPO` }, reason: "The parser ships in this repository", evidence: [{ kind: "url", ref: "https://x" }] }] });
+		expect(mixed.nodes[0]).toEqual({ id: first.nodes[0]!.id, action: "updated" });
+		const ref = c.account.profiles.find((x) => x.profile === "test")!;
+		await runInDurableObject(env.PROFILE.get(env.PROFILE.idFromName(`${ref.userId}:test:${ref.generation}`)), (_i, s) => {
+			expect(s.storage.sql.exec("SELECT id, key FROM nodes WHERE key = ? COLLATE NOCASE", key).toArray()).toEqual([{ id: first.nodes[0]!.id, key }]);
+		});
+	});
+
+	it("keeps exact-key precedence, never resolves a retired node under another casing, and undoes a mixed-case update (#138 review)", async () => {
+		const c = await contextFor(), tag = crypto.randomUUID().slice(0, 8), ref = c.account.profiles.find((x) => x.profile === "test")!;
+		const inStore = <T>(fn: (s: DurableObjectState) => T) => runInDurableObject(env.PROFILE.get(env.PROFILE.idFromName(`${ref.userId}:test:${ref.generation}`)), (_i, s) => fn(s));
+		type Wrote = { nodes: { id: string; action: string }[]; activity_id: number };
+		const node = (key: string, name: string, extra = {}) => call<Wrote>(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key, name }], ...extra });
+		// A prefix in another case folds too, and Undo of a mixed-case rename restores the node's prior state.
+		const base = await node(`github:undo-${tag}/repo`, "Plain name");
+		const renamed = await node(`GITHUB:Undo-${tag}/Repo`, "Quite different title");
+		expect(renamed.nodes).toEqual([{ id: base.nodes[0]!.id, action: "updated" }]);
+		await inStore((s) => {
+			expect(undo(s.storage, ref, renamed.activity_id, { actor: "owner", platform: "test", routedBy: "explicit", userId: ref.userId }).result.action).toBe("undone");
+			expect(s.storage.sql.exec("SELECT name FROM nodes WHERE id = ?", base.nodes[0]!.id).one().name).toBe("Plain name");
+		});
+		// A retired node under the exact key still answers that key, ahead of an active node under another casing.
+		const old = await node(`github:held-${tag}/web`, "Held retired");
+		await inStore((s) => s.storage.sql.exec("UPDATE nodes SET status = 'retired' WHERE id = ?", old.nodes[0]!.id));
+		const live = await node(`github:Held-${tag}/Web`, "Held live");
+		expect(live.nodes[0]!.action).toBe("created");
+		expect((await node(`github:held-${tag}/web`, "Held retired, edited")).nodes).toEqual([{ id: old.nodes[0]!.id, action: "updated" }]);
+		await inStore((s) => expect(s.storage.sql.exec("SELECT name FROM nodes WHERE id = ?", live.nodes[0]!.id).one().name).toBe("Held live"));
+		// Only a retired node under another casing: an edge ref misses it, as an upsert of that spelling does.
+		const gone = await node(`github:ACME-${tag}/WEB`, "Retired fixture");
+		await inStore((s) => s.storage.sql.exec("UPDATE nodes SET status = 'retired' WHERE id = ?", gone.nodes[0]!.id));
+		const edge = { nodes: [{ kind: "component", name: `Edge ${tag}` }], edges: [{ from: { ref: 0 }, rel: "part_of", to: { kind: "project", key: `github:Acme-${tag}/Web` }, reason: "The component ships in this repository", evidence: [{ kind: "url", ref: "https://x" }] }] };
+		expect(await outcome(c, "record_knowledge", { profile: "test", ...edge })).toMatchObject({ ok: false, error: { code: "not_found" } });
+		const fresh = await node(`github:Acme-${tag}/Web`, "Acme web");
+		expect(fresh.nodes[0]!.action).toBe("created");
+		expect(fresh.nodes[0]!.id).not.toBe(gone.nodes[0]!.id);
+	});
+
+	it("reads a key as it was written, never links past the exact node, and undoes a rename past 200 name matches (#138 re-review)", async () => {
+		const c = await contextFor(), tag = crypto.randomUUID().slice(0, 8), ref = c.account.profiles.find((x) => x.profile === "test")!;
+		const inStore = <T>(fn: (s: DurableObjectState) => T) => runInDurableObject(env.PROFILE.get(env.PROFILE.idFromName(`${ref.userId}:test:${ref.generation}`)), (_i, s) => fn(s));
+		type Wrote = { nodes: { id: string; action: string }[]; activity_id: number };
+		const node = (key: string, name: string, kind = "project") => call<Wrote>(c, "record_knowledge", { profile: "test", nodes: [{ kind, key, name }] });
+		// The submitted spelling reads back through explore, trace and timeline.
+		const stored = await node(`github:read-${tag}/repo`, "Read repo"), id = stored.nodes[0]!.id, typed = { key: `github:Read-${tag}/Repo` };
+		expect((await node(typed.key, "Read repo")).nodes[0]!.id).toBe(id);
+		expect((await call<{ node: { id: string } }>(c, "explore", { node: typed, profile: "test" })).node.id).toBe(id);
+		expect(await outcome(c, "trace", { from: typed, mode: "why", profile: "test" })).toMatchObject({ ok: true });
+		const day = 86_400_000, from = new Date(Date.now() - day).toISOString(), to = new Date(Date.now() + day).toISOString();
+		expect((await call<{ node: { id: string } }>(c, "timeline", { node: typed, from, to, profile: "test" })).node.id).toBe(id);
+		// The exact node of a wrong kind, or in flight, refuses the edge; an active legacy casing never takes it instead.
+		const edgeTo = (key: string) => outcome(c, "record_knowledge", { profile: "test", nodes: [{ kind: "component", name: `Edge ${tag} ${key}` }],
+			edges: [{ from: { ref: 0 }, rel: "part_of", to: { kind: "project", key }, reason: "The component ships in this repository", evidence: [{ kind: "url", ref: "https://x" }] }] });
+		const legacy = await node(`github:legacy-${tag}/app`, "Legacy casing");
+		await inStore((s) => s.storage.sql.exec("UPDATE nodes SET key = ? WHERE id = ?", `github:Legacy-${tag}/App`, legacy.nodes[0]!.id));
+		// Both are legacy state now that record_knowledge folds the key: seeded under other keys, then renamed.
+		const exact = await node(`github:exact-${tag}/app`, "Exact, wrong kind", "component");
+		await inStore((s) => s.storage.sql.exec("UPDATE nodes SET key = ? WHERE id = ?", `github:legacy-${tag}/app`, exact.nodes[0]!.id));
+		expect(await edgeTo(`github:legacy-${tag}/app`)).toMatchObject({ ok: false, error: { code: "not_found" } });
+		await inStore((s) => s.storage.sql.exec("UPDATE nodes SET kind = 'project', status = 'moving' WHERE id = ?", exact.nodes[0]!.id));
+		expect(await edgeTo(`github:legacy-${tag}/app`)).toMatchObject({ ok: false, error: { code: "not_found" } });
+		await inStore((s) => expect(s.storage.sql.exec("SELECT count(*) AS n FROM edges WHERE dst = ?", legacy.nodes[0]!.id).one().n).toBe(0));
+		// 200 earlier nodes share the new name: the rename's target still gets its image, so Undo restores it.
+		const crowd = `crowd ${tag}`;
+		for (let b = 0; b < 4; b++) await call(c, "record_knowledge", { profile: "test", nodes: Array.from({ length: 50 }, (_, i) => ({ kind: "component", key: `crowd:${tag}:${b * 50 + i}`, name: crowd })) });
+		const target = await node(`github:crowd-${tag}/repo`, "Before the crowd");
+		const renamed = await node(`github:Crowd-${tag}/Repo`, crowd);
+		expect(renamed.nodes).toEqual([{ id: target.nodes[0]!.id, action: "updated" }]);
+		await inStore((s) => {
+			expect(undo(s.storage, ref, renamed.activity_id, { actor: "owner", platform: "test", routedBy: "explicit", userId: ref.userId }).result.action).toBe("undone");
+			expect(s.storage.sql.exec("SELECT name FROM nodes WHERE id = ?", target.nodes[0]!.id).one().name).toBe("Before the crowd");
+		});
+	});
+
 	it("refuses an edge without a reason or evidence, a decision without why, and person nodes in me", async () => {
 		const c = await contextFor();
 		const nodes = [{ kind: "component", name: "Alpha" }, { kind: "component", name: "Beta" }];

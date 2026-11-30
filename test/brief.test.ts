@@ -124,7 +124,7 @@ describe("recall changes (#125)", () => {
 		const c = await contextFor(), a = "zephyr", b = "quokka";
 		const strong = await save(c, { name: `${a} ${b}`, type: "reference", profile: "test", description: `${a} ${b}` });
 		const filler = "elephant ".repeat(40);
-		const weak = await save(c, { name: `weak ${uniq()}`, type: "reference", profile: "test", description: `${a} ${filler}` });
+		const weak = await save(c, { name: "weak filler", type: "reference", profile: "test", description: `${a} ${filler}` });
 		const ref = c.account.profiles.find((p) => p.profile === "test")!;
 		const stub = env.PROFILE.get(env.PROFILE.idFromName(`${ref.userId}:test:${ref.generation}`));
 		await drainEmbeddings(stub);

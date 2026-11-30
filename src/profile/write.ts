@@ -11,7 +11,7 @@ import { compact, contentRows, Unfold, unfoldStep } from "./compact";
 import { runArchive, stagedArchiveActivity, stagedUndo } from "./archive-operations";
 import { assertRefreshOpen } from "./daily-proof";
 import { archiveNode, purgeAfter } from "./archive";
-import { linkIdentifiers, resolveMentions, type Consumed } from "./extract";
+import { keyCollate, keyedNode, linkIdentifiers, resolveMentions, type Consumed } from "./extract";
 import { sizeLevel } from "./housekeeping";
 import { flagProtected, mayChange } from "./protect";
 import { assertWritable } from "./transfer";
@@ -500,7 +500,7 @@ function gate(sql: SqlStorage, _who: Who, cmd: WriteCommand, ctx: WriteContext):
 	});
 	if (cmd.op === "knowledge") for (const n of cmd.args.nodes ?? []) {
 		if (n.attrs && (Object.hasOwn(n.attrs,"import_review") || Object.hasOwn(Object(n.attrs.source),"owner_classification"))) throw Fail.of("validation","import_review and source.owner_classification are reserved for authenticated import",{reason:"reserved_import_policy"});
-		const ids = sql.exec<{id:string}>("SELECT id FROM nodes WHERE key = ? OR (key IS NULL AND kind = ? AND scope = ? AND norm_name = ?)",n.key ?? null,n.kind,n.scope ?? "default",normalizeName(n.name)).toArray().map(r=>r.id);
+		const ids = sql.exec<{id:string}>(`SELECT id FROM nodes WHERE key = ?${keyCollate(n.key ?? "")} OR (key IS NULL AND kind = ? AND scope = ? AND norm_name = ?)`,n.key ?? null,n.kind,n.scope ?? "default",normalizeName(n.name)).toArray().map(r=>r.id);
 		assertArchiveUnchanged(sql,ids);
 	}
 	if (sizeLevel(sql.databaseSize) !== "ok" && ctx.actor === "index" && (cmd.op === "upload" || (cmd.op === "knowledge" && cmd.args.nodes?.some((n) => n.kind === "commit")))) {
@@ -526,7 +526,7 @@ function protectedTargets(sql: SqlStorage, who: Who, cmd: WriteCommand, ctx: Wri
 	}
 	if (cmd.op === "knowledge") {
 		for (const n of cmd.args.nodes ?? []) {
-			const row = n.key ? sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = ? AND status <> 'moved'", n.key).toArray()[0]
+			const row = n.key ? keyedNode(sql, n.key)
 				: sql.exec<{ id: string }>("SELECT id FROM nodes WHERE kind = ? AND scope = ? AND norm_name = ? AND key IS NULL AND memory_type IS NOT 'project' AND status = 'active' LIMIT 1", n.kind, n.scope !== undefined ? scopeOf(n.scope) : "default", normalizeName(n.name)).toArray()[0];
 			if (row) ids.push(row.id);
 		}
@@ -659,8 +659,10 @@ function judgmentEdge(tx: Tx, e: EdgeInput, ends: () => [string, string]): { id:
 function resolveRef(tx: Tx, r: KnowledgeRef, made: { id: string }[]): string {
 	if ("ref" in r) { const hit = made[r.ref]; if (!hit) throw Fail.of("validation", `ref ${r.ref} names no node in this call`, { reason: "bad_ref" }); return hit.id; }
 	if ("id" in r) { if (!visible(tx.sql, r.id)) throw Fail.of("not_found", `no node with id '${r.id}' in this profile; links across profiles are not written here`); return r.id; }
+	const keyed = "key" in r ? keyedNode(tx.sql, r.key) : undefined;
 	const row = "key" in r
-		? tx.sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = ? AND kind = ? AND status NOT IN ('moved','moving','incoming')", r.key, r.kind).toArray()[0]
+		// The exact node answers its key even when it cannot be linked, so a wrong kind or a record in flight refuses, never another casing.
+		? (keyed && keyed.kind === r.kind && !["moving", "incoming"].includes(keyed.status) ? keyed : undefined)
 		: tx.sql.exec<{ id: string }>("SELECT id FROM nodes WHERE kind = ? AND norm_name = ? AND scope = ? AND status = 'active' ORDER BY rowid LIMIT 1", r.kind, normalizeName(r.name), r.scope !== undefined ? scopeOf(r.scope) : "default").toArray()[0];
 	if (!row) throw Fail.of("not_found", `no ${r.kind} node matches ${"key" in r ? r.key : r.name}`);
 	return row.id;
@@ -727,7 +729,7 @@ function knowledge(tx: Tx, who: Who, a: KnowledgeArgs): WriteOutput {
 		const scope = n.scope !== undefined ? scopeOf(n.scope) : "default";
 		const { attrs, stripped } = stripPersonal(n.kind, n.attrs);
 		const existing = n.key
-			? tx.sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = ? AND status <> 'moved'", n.key).toArray()[0]
+			? keyedNode(tx.sql, n.key)
 			: tx.sql.exec<{ id: string }>("SELECT id FROM nodes WHERE kind = ? AND scope = ? AND norm_name = ? AND key IS NULL AND memory_type IS NOT 'project' AND status = 'active' ORDER BY rowid LIMIT 1",
 				n.kind, scope, normalizeName(name)).toArray()[0];
 		const description = n.description ?? "";

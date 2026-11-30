@@ -10,7 +10,7 @@ import { Fail, type ErrorCode, type WriteCommand, type WriteContext } from "../d
 import { markUndone } from "./daily-proof";
 import { archivedNodeIds, archiveNode, archiveRows, purgeAfter, putRow, REMOVALS, restoreArchived, type ArchiveTx, type Row } from "./archive";
 import { readNode, runWrite, snapshot, type Who, type WriteOutput } from "./write";
-import type { Consumed } from "./extract";
+import { keyedNode, type Consumed } from "./extract";
 import { assertWritable } from "./transfer";
 import { assertNotWiped } from "./wipe";
 import { snapshotEdges, uploadKey, uploadNodeKeys } from "./work-upload";
@@ -60,7 +60,7 @@ export interface UndoTx extends ArchiveTx { readonly ctx: Pick<WriteContext, "de
 /** Images of every node `cmd` may change (by id, supersedes, name, key or edge endpoint), their evidence and that of their edges, and the edges a knowledge write may end. */
 export function beforeImages(sql: SqlStorage, cmd: WriteCommand): Before {
 	const a = cmd.args as unknown as Record<string, unknown>;
-	const ids = new Set<string>(), names = new Set<string>(), keys = new Set<string>(), ends: number[] = [];
+	const ids = new Set<string>(), targets = new Set<string>(), names = new Set<string>(), keys = new Set<string>(), ends: number[] = [];
 	const name = (v: unknown) => {
 		try { if (typeof v === "string") names.add(normalizeName(v)); } catch { /* no usable name: the write itself refuses it */ }
 	};
@@ -79,19 +79,21 @@ export function beforeImages(sql: SqlStorage, cmd: WriteCommand): Before {
 	// A flag changes its named node, or every node of the key in the profile; a tombstone it creates needs no image.
 	if (cmd.op === "fact_flag") for (const id of flagTargetIds(sql, cmd.args)) ids.add(id);
 	if (cmd.op === "knowledge") {
-		for (const n of cmd.args.nodes ?? []) { name(n.name); if (n.key) keys.add(n.key); }
+		// A key resolves as the write resolves it, so a node matched under another casing keeps its image (#138).
+		for (const n of cmd.args.nodes ?? []) { name(n.name); if (n.key) { keys.add(n.key); const hit = keyedNode(sql, n.key); if (hit) targets.add(hit.id); } }
 		for (const e of cmd.args.end ?? []) ends.push(e.edge);
 		for (const e of cmd.args.edges ?? []) {
 			for (const r of [e.from, e.to]) {
 				if ("id" in r) ids.add(r.id);
-				else if ("key" in r) keys.add(r.key);
+				else if ("key" in r) { keys.add(r.key); const hit = keyedNode(sql, r.key); if (hit) targets.add(hit.id); }
 				else if ("name" in r) name(r.name);
 			}
 		}
 	}
 	const json = (s: Iterable<unknown>) => JSON.stringify([...s]);
-	const found = sql.exec<{ id: string }>(`SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?)) OR norm_name IN (SELECT value FROM json_each(?))
-		OR key${cmd.op === "upload" ? " COLLATE NOCASE" : ""} IN (SELECT value FROM json_each(?)) LIMIT ${MAX_IMAGES}`, json(ids), json(names), json(keys)).toArray().map((r) => r.id);
+	// The resolved key targets come first, outside the cap, so many name matches never push the node the write changes out (#138).
+	const found = [...new Set([...targets, ...sql.exec<{ id: string }>(`SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?)) OR norm_name IN (SELECT value FROM json_each(?))
+		OR key${cmd.op === "upload" ? " COLLATE NOCASE" : ""} IN (SELECT value FROM json_each(?)) LIMIT ${MAX_IMAGES}`, json(ids), json(names), json(keys)).toArray().map((r) => r.id)])];
 	const nodes: Before["nodes"] = {};
 	for (const row of sql.exec<Row>("SELECT * FROM nodes WHERE id IN (SELECT value FROM json_each(?))", json(found))) nodes[String(row.id)] = { row, texts: [] };
 	for (const t of sql.exec<Row>("SELECT * FROM texts WHERE node_id IN (SELECT value FROM json_each(?)) AND (part IN ('head', 'body') OR (part = 'summary' AND live = 1))", json(found))) nodes[String(t.node_id)]?.texts.push(t);

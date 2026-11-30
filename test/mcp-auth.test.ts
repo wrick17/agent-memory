@@ -1470,7 +1470,7 @@ describe("v2 health vector count (#11)", () => {
 		const quiet = async () => {
 			for (const stub of stubs) {
 				await evictDurableObject(stub).catch(() => undefined); // rejects only when the object is not running
-				await drainEmbeddings(stub);
+				expect(await drainEmbeddings(stub), "cards still waiting for an embedding").toBe(0);
 			}
 		};
 		await quiet();

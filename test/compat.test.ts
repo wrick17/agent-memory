@@ -44,6 +44,7 @@ describe("v2 storage compatibility (issue #5)", () => {
 	/** Puts a v9 profile back into the deployed v8 shape: no v2 tables, and maintenance under v2's DDL, indexes and triggers. */
 	const toV8 = (sql: SqlStorage) => {
 		for (const t of NEW_PROFILE) sql.exec(`DROP TABLE ${t}`);
+		sql.exec("DROP INDEX nodes_key_nocase"); // v11
 		const v2 = PROFILE_MIGRATIONS[1]!;
 		sql.exec("ALTER TABLE maintenance RENAME TO maintenance_old");
 		sql.exec(v2.find((s) => s.startsWith("CREATE TABLE maintenance ("))!);

@@ -151,7 +151,11 @@ describe("corpus main flow", () => {
 		await uploadCorpus({ source, client: p.client, profile: p.name, tables: TABLES, asOf: AS_OF, fileSha256: FILE, state: {} });
 		await call(await contextFor(), "record_knowledge", { profile: p.name, nodes: [{ kind: "project", key: "github:acme/web", name: "acme/web" },
 			{ kind: "commit", key: `git:acme/web@${sha(1)}`, name: "Fix the token refresh loop" }, { kind: "project", key: "github:o'x/y", name: "quoted" }, { kind: "person", name: "Alice" },
-			{ kind: "project", key: "github:Acme/Web", name: "Acme/Web" }, { kind: "commit", key: `git:Acme/Web@${sha(1)}`, name: "Same commit, other case" }] });
+			{ kind: "project", key: "github:Acme/Web-seed", name: "Acme/Web" }, { kind: "commit", key: `git:Acme/Web-seed@${sha(1)}`, name: "Same commit, other case" }] });
+		// record_knowledge matches another casing of a GitHub key (#138), so the mixed-case nodes are legacy state: seeded, then given their keys.
+		await runInDurableObject(env.PROFILE.get(env.PROFILE.idFromName(`${OWNER}:${p.name}:${p.generation}`)), (_i, s) => {
+			s.storage.sql.exec("UPDATE nodes SET key = replace(key, 'Acme/Web-seed', 'Acme/Web') WHERE key LIKE '%Acme/Web-seed%'");
+		});
 		const explore = async (key: string, e?: Env) => {
 			const r = (await p.rpc("tools/call", { name: "explore", arguments: { profile: p.name, node: { key } } }, p.reader, e)).result as { content: { text: string }[]; isError?: boolean };
 			expect(r.isError).not.toBe(true);
