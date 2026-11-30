@@ -6,6 +6,7 @@ import { canonicalJson, isScope, normalizeScope, sha256 } from "../domain/ids";
 import { redactText } from "../domain/redact";
 import { nextSeq } from "../storage";
 import { Fail } from "../domain/types";
+import { normalizeRemote } from "../routing";
 import { identifiers, linkIdentifiers, resolveMentionsAlone, type TxLike } from "./extract";
 import { sizeLevel } from "./housekeeping";
 import { assertWritable } from "./transfer";
@@ -43,6 +44,17 @@ export function captureProjectKey(raw: string | undefined): string | null {
 	const m = PROJECT_KEY.exec(raw?.trim().toLowerCase().replace(/\.git$/, "") ?? "");
 	return m && !NOT_PROJECT.test(m[1]!) && !NOT_PROJECT.test(m[2]!) ? `github:${m[1]}/${m[2]}` : null;
 }
+/**
+ * The project key of a raw git remote an agent sends with an MCP write: only a remote on a GitHub host itself (github.com or
+ * ssh.github.com, as the client's facts.mjs repoKey accepts) names one. The server cannot resolve an SSH host alias, so an alias or
+ * any other host names no project.
+ */
+export function remoteProjectKey(remote: string): string | null {
+	const [host, owner, name, ...rest] = normalizeRemote(remote).split("/");
+	if ((host !== "github.com" && host !== "ssh.github.com") || !owner || !name || rest.length) return null;
+	return captureProjectKey(`github:${owner}/${name}`);
+}
+
 export type ItemResult = { range_id: string; part_id: string; status: "stored" | "replayed" | "refused"; reason?: string };
 
 export function parseRange(rangeId: string): { client: string; session: string; epoch: string; start: number; end: number } | null {

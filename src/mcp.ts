@@ -10,7 +10,7 @@ import { statedFirst } from "./domain/rank";
 import { EVIDENCE_KINDS, fail, KNOWLEDGE_KINDS, MEMORY_KINDS, MEMORY_TYPES, ok, PROFILE_NAME, RELATIONS, type Caller, type Outcome, type ProfileRef, type ReadQuery, type RecallHit, type RecallPage, type Scope, type WriteCommand, type WriteContext } from "./domain/types";
 import { ANSWER_BYTES } from "./corpus/query";
 import { MAINTENANCE_TOOLS } from "./maintenance-tools";
-import { APPEND_MAX, embeddingsOn, factRoute, ME_MERGE_KINDS, meMergeable, NOTE_MAX, projectScopes, REPO_KEY, scopedRulesFirst, SEMANTIC_MS, type ProfileStore } from "./profile/store";
+import { APPEND_MAX, embeddingsOn, factRoute, ME_MERGE_KINDS, meMergeable, NOTE_MAX, projectScopes, remoteProjectKey, REPO_KEY, scopedRulesFirst, SEMANTIC_MS, type ProfileStore } from "./profile/store";
 import { mayUse, readSet, routeWrite, type Route } from "./routing";
 import { explore, exploreSchema, GRAPH_TOOL_TEXT, timeline, timelineSchema, trace, traceSchema } from "./graph-tools";
 import { BOARD_TOOL_TEXT, workBoard, workBoardSchema } from "./board-tools";
@@ -161,7 +161,7 @@ export const TOOLS = [
 
 // Stubs typed with the stores' own signatures; every value crossing RPC is plain JSON-like data.
 export const profileStub = (env: Env, ref: ProfileRef) =>
-	env.PROFILE.get(env.PROFILE.idFromName(`${ref.userId}:${ref.profile}:${ref.generation}`)) as unknown as Pick<ProfileStore, "archiveOperation" | "archiveOperationStatus" | "write" | "read" | "ingest" | "upload" | "captureState" | "importStep" | "maintenance" | "noteRecall" | "decideEvalCandidate" | "readV2" | "queueOwner" | "facts">;
+	env.PROFILE.get(env.PROFILE.idFromName(`${ref.userId}:${ref.profile}:${ref.generation}`)) as unknown as Pick<ProfileStore, "archiveOperation" | "archiveOperationStatus" | "write" | "read" | "ingest" | "linkProjects" | "upload" | "captureState" | "importStep" | "maintenance" | "noteRecall" | "decideEvalCandidate" | "readV2" | "queueOwner" | "facts">;
 export const accountStub = (env: Env, userId: string) =>
 	env.ACCOUNT.get(env.ACCOUNT.idFromName(userId)) as unknown as Pick<AccountStore, "context" | "bindRequest" | "releaseRequest" | "recordNodes" | "resolveNode" | "meter" | "admin" | "bindImport" | "reserveImport" | "finishTransferRequest">;
 
@@ -306,8 +306,10 @@ async function write(c: ToolContext, op: "save_memory" | "append_memory" | "capt
 	}
 	const cmd = ({ save_memory: { op: "save", args: rest }, append_memory: { op: "append", args: rest }, capture_memory: { op: "capture", args: rest },
 		review_candidates: { op: "candidate", args: rest }, record_knowledge: { op: "knowledge", args: rest } })[op] as WriteCommand;
+	// #139: a journal saved or appended from a known GitHub repo links to that repo's project inside the same write, so its undo covers the link.
+	const project = (op === "save_memory" || op === "append_memory") && repo?.remote ? remoteProjectKey(repo.remote) : null;
 	const res = await profileStub(c.env, ref).write(ref, cmd, {
-		actor: c.actor ?? "agent", ...(c.caller.deviceId ? { deviceId: c.caller.deviceId } : {}),
+		actor: c.actor ?? "agent", ...(c.caller.deviceId ? { deviceId: c.caller.deviceId } : {}), ...(project ? { project } : {}),
 		platform: c.platform, routedBy, payloadHash, ...(legacyHash ? { legacyHash } : {}), userId: c.caller.userId,
 		// The profile runs the me guard inside its transaction, after checking for a committed replay. Naming me, or a me record by
 		// its id, is the caller's own choice; no rule or device default ever routes to me.

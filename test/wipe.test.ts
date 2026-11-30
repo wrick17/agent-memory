@@ -120,9 +120,13 @@ describe("profile wipe", () => {
 		const vid = (p: string, id: string) => `g${r.ref(p).generation}:${id}`;
 		await vectors.upsert([vid("personal", moved.id), vid("test", native.id), vid("personal", note.id)].map((id) => ({ id, values: Array.from({ length: 64 }, (_, i) => (i === 1 ? 1 : 0)), namespace: "fixture" })));
 
+		// #139 backfill receipts are ids only; one naming a purged copy goes with it, another stays.
+		await r.profile(r.ref("personal"), (s) => s.sql.exec("INSERT INTO profile_meta (key, value) VALUES ('link-receipt:purged', ?), ('link-receipt:kept', ?)",
+			JSON.stringify({ nodes: [moved.id] }), JSON.stringify({ nodes: [unrelated.id] })));
 		const done = unwrap(await wipeProfile(env, r.wipes, r.caller, "test", "test"));
 		const report = JSON.parse(done.report) as { state: string; purged: number; redacted: number; preserved: string[] };
 		expect(report).toMatchObject({ state: "done", preserved: [pref.id] });
+		expect(await r.profile(r.ref("personal"), (s) => s.sql.exec("SELECT key FROM profile_meta WHERE key LIKE 'link-receipt:%'").toArray())).toEqual([{ key: "link-receipt:kept" }]);
 		expect(report.redacted).toBeGreaterThan(0);
 
 		await r.onAccount((s) => {

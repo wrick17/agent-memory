@@ -8,6 +8,7 @@ import { call, contextFor, deviceToken, OWNER, outcome } from "./helpers";
 import { captureProjectKey, ingest, type IngestBatch } from "../src/profile/capture";
 import { learningFor } from "../src/profile/lessons";
 import { runWrite } from "../src/profile/write";
+import { housekeep } from "../src/profile/housekeeping";
 import { listSessions, sessionDetail } from "../src/profile/sessions";
 import { mergeSessions, parseSessionsCursor } from "../src/sessions";
 import type { SessionRow } from "../src/viewer/types";
@@ -625,5 +626,149 @@ describe("capture project tagging", () => {
 		expect(await inProfile("work", (sql) => listSessions(sql, { limit: 100 }).rows.find((r) => r.id === nodeOf("thr_work"))?.project_key)).toBe("github:sequoia-engineering/kernel-tag-frontend");
 		expect(await runInDurableObject(env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER)), (_i, s) => s.storage.sql.exec<{ term: string }>("SELECT term FROM sensitive_terms WHERE term LIKE '%kernel-tag-frontend%'").toArray().map((r) => r.term)))
 			.toEqual(expect.arrayContaining(["sequoia-engineering/kernel-tag-frontend"]));
+	});
+
+	it("links already-captured sessions in a dry-run-first batch that one undo removes exactly, and replays a lost reply's receipt", async () => {
+		const { token } = await deviceToken("capture-backfill", ["ingest"], ["test", "me"], "test");
+		for (const id of ["thr_bf1", "thr_bf2"]) await post(token, "/v1/ingest", { session: { client: "codex", id }, digests: [heuristic(id, 0)] });
+		await post(token, "/v1/ingest", { session: { client: "codex", id: "thr_bf_old" }, project: "github:owner/moved-from", digests: [heuristic("thr_bf_old", 0)] });
+		const links = (extra: Record<string, unknown> = {}, sessions = ["thr_bf1", "thr_bf2", "thr_bf_none", "thr_bf_old"]) =>
+			({ links: { run: "link-test-0001", project: "github:Owner/Backfill", sessions: sessions.map((id) => ({ client: "codex", id })), ...extra } });
+		const statuses = (d: Record<string, unknown>) => (d.results as { source: string; status: string }[]).map((r) => r.status);
+		// A dry run writes nothing, not even the registration drain: a stale obligation stays until a real batch.
+		await inProfile("test", (sql) => sql.exec("INSERT INTO profile_meta (key, value) VALUES ('capture-register:stale-dry-run', 'x')"));
+		const dry = await post(token, "/v1/ingest", links({ dry_run: true }));
+		expect([dry.status, dry.data.project, dry.data.creates_project, statuses(dry.data)]).toEqual([200, "github:owner/backfill", true, ["would_link", "would_link", "not_found", "other_project"]]);
+		expect(await inProfile("test", (sql) => sql.exec("SELECT key FROM nodes WHERE key = 'github:owner/backfill' UNION ALL SELECT key FROM profile_meta WHERE key = 'capture-register:stale-dry-run'").toArray()))
+			.toEqual([{ key: "capture-register:stale-dry-run" }]);
+		// A batch pinned to another generation is refused with nothing written.
+		const stale = await post(token, "/v1/ingest", links({ generation: "not-this-one" }));
+		expect([stale.status, await inProfile("test", (sql) => sql.exec("SELECT 1 FROM nodes WHERE key = 'github:owner/backfill'").toArray())]).toEqual([409, []]);
+		const done = await post(token, "/v1/ingest", links({ generation: dry.data.generation }));
+		expect([done.data.profile, statuses(done.data), typeof done.data.activity_id, typeof done.data.project_activity_id]).toEqual(["test", ["linked", "linked", "not_found", "other_project"], "number", "number"]);
+		// The same batch again (its reply was lost), real or dry run: the stored receipt verbatim, with its undo state.
+		for (const extra of [{ generation: dry.data.generation }, { dry_run: true }]) {
+			const again = await post(token, "/v1/ingest", links(extra));
+			expect([again.data.replayed, again.data.activity_id, again.data.project_activity_id, again.data.undone, statuses(again.data)])
+				.toEqual([true, done.data.activity_id, done.data.project_activity_id, { activity: false, project_activity: false }, ["linked", "linked", "not_found", "other_project"]]);
+		}
+		expect(statuses((await post(token, "/v1/ingest", links({ dry_run: true }, ["thr_bf1"]))).data)).toEqual(["already_linked"]);
+		for (const bad of [links({}, Array.from({ length: 26 }, (_, i) => `thr_x${i}`)), { links: { ...links().links, run: "x" } }]) expect((await post(token, "/v1/ingest", bad)).status).toBe(400);
+		expect(statuses((await post(token, "/v1/ingest", { links: { ...links().links, project: "github:fixture/v1" } })).data)).toEqual(["skipped", "skipped", "skipped", "skipped"]);
+		expect((await post(token, "/v1/ingest", { ...links(), profile: "me" })).status).toBe(403);
+		// Live capture uses the backfill's project afterwards; undoing the batch still removes exactly its own links and keeps the project.
+		await post(token, "/v1/ingest", { session: { client: "codex", id: "thr_bf_live" }, project: "github:owner/backfill", digests: [heuristic("thr_bf_live", 0)] });
+		await onStore("test", (_s, storage, who) => {
+			const sql = storage.sql, project = sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = 'github:owner/backfill'").one().id;
+			const edges = () => sql.exec<{ src: string }>("SELECT src FROM edges WHERE dst = ? AND rel = 'part_of' AND ended_at IS NULL ORDER BY src", project).toArray().map((r) => r.src);
+			expect(edges()).toEqual([nodeOf("thr_bf1"), nodeOf("thr_bf2"), nodeOf("thr_bf_live")].sort());
+			runWrite(storage, who, { op: "undo", args: { activity_id: done.data.activity_id as number, request_id: "undo-backfill" } }, { actor: "owner", platform: "test", routedBy: "test", userId: who.userId, payloadHash: "undo-backfill" });
+			expect(edges()).toEqual([nodeOf("thr_bf_live")]);
+			expect(sql.exec("SELECT status FROM nodes WHERE id = ?", project).one().status).toBe("active");
+			expect(sql.exec("SELECT count(*) AS n FROM nodes WHERE id IN (?, ?) AND status = 'active'", nodeOf("thr_bf1"), nodeOf("thr_bf2")).one().n).toBe(2);
+		});
+		expect((await post(token, "/v1/ingest", links())).data.undone).toEqual({ activity: true, project_activity: false });
+	});
+
+	it("links at most max_links per call, keeps only ids and statuses in the receipt, and once housekeeping expires its activity replays it as expired without writing", async () => {
+		const { token } = await deviceToken("capture-backfill-cap", ["ingest"], ["test"], "test");
+		for (const id of ["thr_cap1", "thr_cap2"]) await post(token, "/v1/ingest", { session: { client: "codex", id }, digests: [heuristic(id, 0)] });
+		const body = { links: { run: "link-test-cap", project: "github:owner/capped", sessions: ["thr_cap1", "thr_cap2"].map((id) => ({ client: "codex", id })), max_links: 1 } };
+		const statuses = (d: Record<string, unknown>) => (d.results as { status: string }[]).map((r) => r.status);
+		const r = await post(token, "/v1/ingest", body);
+		expect(statuses(r.data)).toEqual(["linked", "deferred"]);
+		expect((await post(token, "/v1/ingest", { links: { ...body.links, max_links: 26 } })).status).toBe(400);
+		await inProfile("test", (sql) => {
+			const values = sql.exec<{ value: string }>("SELECT value FROM profile_meta WHERE key LIKE 'link-receipt:%'").toArray().map((v) => v.value).join("\n");
+			expect(values).not.toMatch(/thr_|session:|github:|owner|capped|backfill/);
+		});
+		// Housekeeping expires the batch's activity on its retention and keeps the receipt.
+		const counts = (sql: SqlStorage) => sql.exec(`SELECT (SELECT count(*) FROM activity WHERE id = ?) AS activity, (SELECT count(*) FROM edges) AS edges,
+			(SELECT count(*) FROM profile_meta WHERE key LIKE 'link-receipt:%') AS receipts`, r.data.activity_id as number).one();
+		const before = await onStore("test", (_s, storage, who) => {
+			const sql = storage.sql;
+			sql.exec("UPDATE activity SET at = '2024-01-01T00:00:00.000Z' WHERE id = ?", r.data.activity_id as number);
+			for (const stage of ["dedupe", "ttl", "purge", "queue"]) sql.exec("INSERT INTO cursors (stage, due_at) VALUES (?, ?) ON CONFLICT (stage) DO UPDATE SET due_at = excluded.due_at", stage, stage === "purge" ? 0 : Date.now() + 86_400_000);
+			housekeep(storage, who as never);
+			return counts(sql);
+		});
+		// The purge's own activity row can take the expired id; the receipt still reads as expired.
+		expect(await inProfile("test", (sql) => sql.exec("SELECT count(*) AS n FROM activity WHERE at = '2024-01-01T00:00:00.000Z'").one().n)).toBe(0);
+		const expired = await post(token, "/v1/ingest", body);
+		expect([expired.data.replayed, expired.data.expired, expired.data.activity_id, statuses(expired.data)]).toEqual([true, true, undefined, ["expired", "expired"]]);
+		expect(await inProfile("test", counts)).toEqual(before);
+	});
+
+	it("keeps a created project's mention resolution inside the batch's one write budget, leaving the rest recorded", async () => {
+		const own = Array.from({ length: 120 }, (_, i) => `thr_own${i}`), batch = Array.from({ length: 25 }, (_, i) => `thr_bud${i}`);
+		type Linker = { linkProjects(who: unknown, r: Record<string, unknown>): Promise<{ ok: boolean; value: { results: { status: string }[] } }> };
+		await onStore("test", async (store, storage, who) => {
+			for (const id of [...own, ...batch]) await store.ingest(who, { session: { client: "codex", id }, digests: [heuristic(id, 0)], manifests: [] });
+			for (const id of own) storage.sql.exec("INSERT INTO evidence (owner, kind, ref, note, seq) VALUES (?, 'mention', 'github:owner/budget', NULL, 1)", `n:${nodeOf(id)}`);
+			const r = await (store as unknown as Linker).linkProjects(who, { project: "github:owner/budget", sources: batch.map((id) => `session:codex:${id}`), platform: "capture", routedBy: "test", run: "link-test-budget" });
+			expect([r.ok, r.value.results.filter((x) => x.status === "linked").length]).toEqual([true, 25]);
+			const left = storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM evidence WHERE kind = 'mention' AND ref = 'github:owner/budget'").one().n;
+			// The project write ran with the link write's reserve already charged: at most about half the mentions an unshared budget allows.
+			expect(left).toBeGreaterThan(0);
+			expect(own.length - left).toBeLessThanOrEqual(60);
+		});
+	});
+
+	it("gives an overlapping retry of a backfill batch the committed receipt, not a receipt without an undo id", async () => {
+		for (const id of ["thr_ov1", "thr_ov2"]) await onStore("test", (store, _st, who) => store.ingest(who, { session: { client: "codex", id }, digests: [heuristic(id, 0)], manifests: [] }));
+		const req = { project: "github:owner/overlap", sources: ["session:codex:thr_ov1", "session:codex:thr_ov2"], platform: "capture", routedBy: "test", run: "link-test-overlap" };
+		type Linker = { access(who: unknown, ids?: string[]): Promise<void>; linkProjects(who: unknown, r: typeof req): Promise<{ ok: boolean; value: Record<string, unknown> }> };
+		await onStore("test", async (s, _st, who) => {
+			const store = s as unknown as Linker, access = store.access.bind(store);
+			let inner: ReturnType<Linker["linkProjects"]> | undefined;
+			// The second call starts and commits while the first awaits the account after planning.
+			store.access = async (w, ids) => { await access(w, ids); if (ids !== undefined && !inner) await (inner = store.linkProjects(who, req)); };
+			try {
+				const outer = await store.linkProjects(who, req), first = await inner!;
+				expect(typeof first.value.activity_id).toBe("number");
+				expect([outer.value.replayed, outer.value.activity_id, outer.value.project_activity_id]).toEqual([true, first.value.activity_id, first.value.project_activity_id]);
+			} finally { store.access = access; }
+		});
+	});
+
+	it("links a journal written through MCP to its repo's existing project inside the write, so the write's undo takes the link too", async () => {
+		const c = await contextFor();
+		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:acme/journaled", name: "Journaled" }] });
+		const linkedTo = (name: string) => inProfile("test", (sql) => sql.exec<{ key: string; rel: string }>(`SELECT p.key, e.rel FROM nodes j JOIN edges e ON e.src = j.id AND e.ended_at IS NULL
+			JOIN nodes p ON p.id = e.dst WHERE j.name = ? AND j.kind = 'journal' AND p.kind = 'project'`, name).toArray());
+		const save = (name: string, repo?: { remote: string }) => call<{ activity_id: number }>(c, "save_memory", { profile: "test", name, type: "project", kind: "journal", description: "test journal", ...(repo ? { repo } : {}) });
+		await save("journal-gh", { remote: "git@github.com:Acme/Journaled.git" });
+		expect(await linkedTo("journal-gh")).toEqual([{ key: "github:acme/journaled", rel: "relates_to" }]);
+		await call(c, "append_memory", { profile: "test", name: "journal-gh", content: "entry", request_id: "jr-append-1", repo: { remote: "https://github.com/acme/journaled" } });
+		expect(await linkedTo("journal-gh")).toHaveLength(1);
+		const sshSave = await save("journal-ssh", { remote: "ssh://git@ssh.github.com:443/acme/journaled.git" });
+		expect(await linkedTo("journal-ssh")).toEqual([{ key: "github:acme/journaled", rel: "relates_to" }]);
+		// An SSH alias, a bare single-label host, another host, an unknown project and no repo: no link, and no project node is created.
+		for (const [name, remote] of [["journal-alias", "git@github.com-work:acme/journaled.git"], ["journal-bare", "https://gitlab/acme/journaled"],
+			["journal-other", "git@gitlab.com:acme/journaled.git"], ["journal-new", "git@github.com:acme/unseen.git"], ["journal-none", undefined]] as const) {
+			await save(name, remote ? { remote } : undefined);
+			expect(await linkedTo(name)).toEqual([]);
+		}
+		expect(await inProfile("test", (sql) => sql.exec("SELECT 1 FROM nodes WHERE key = 'github:acme/unseen'").toArray())).toEqual([]);
+		// A link that fails (here an edge into a reserved fact scope) never fails the journal write and leaves no edge or evidence behind.
+		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:acme/reserved", name: "Reserved" }] });
+		await inProfile("test", (sql) => sql.exec("UPDATE nodes SET scope = 'repo-fact' WHERE key = 'github:acme/reserved'"));
+		await save("journal-reserved", { remote: "git@github.com:acme/reserved.git" });
+		expect(await inProfile("test", (sql) => sql.exec(`SELECT (SELECT count(*) FROM nodes WHERE name = 'journal-reserved' AND status = 'active') AS journals,
+			(SELECT count(*) FROM edges e JOIN nodes j ON j.id = e.src WHERE j.name = 'journal-reserved') AS edges`).one())).toEqual({ journals: 1, edges: 0 });
+		await call(c, "save_memory", { profile: "test", name: "rule-gh", type: "feedback", description: "a rule", repo: { remote: "git@github.com:acme/journaled.git" } });
+		expect(await inProfile("test", (sql) => sql.exec("SELECT 1 FROM nodes n JOIN edges e ON e.src = n.id WHERE n.name = 'rule-gh'").toArray())).toEqual([]);
+		// An append that adds the link: its undo removes the link and keeps the journal.
+		const late = await call<{ activity_id: number }>(c, "append_memory", { profile: "test", name: "journal-none", content: "entry", request_id: "jr-append-2", repo: { remote: "git@github.com:acme/journaled.git" } });
+		expect(await linkedTo("journal-none")).toHaveLength(1);
+		await onStore("test", (_s, storage, who) => {
+			const undo = (id: number) => runWrite(storage, who, { op: "undo", args: { activity_id: id, request_id: `undo-journal-${id}` } }, { actor: "owner", platform: "test", routedBy: "test", userId: who.userId, payloadHash: `undo-journal-${id}` });
+			undo(late.activity_id);
+			// Undoing the save that created a linked journal is not blocked by its link (the link is part of that write).
+			undo(sshSave.activity_id);
+		});
+		expect(await linkedTo("journal-none")).toEqual([]);
+		expect(await inProfile("test", (sql) => sql.exec("SELECT name FROM nodes WHERE name IN ('journal-none', 'journal-ssh') AND status = 'active'").toArray())).toEqual([{ name: "journal-none" }]);
+		expect(await linkedTo("journal-ssh")).toEqual([]);
 	});
 });

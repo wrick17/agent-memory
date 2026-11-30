@@ -2102,6 +2102,67 @@ describe("capture project tagging", () => {
 		assert.deepEqual(am.withDefaults({}).capture, { workspaces: {} });
 	});
 
+	it("link-projects batches by checkout, pins each intent's destination before sending, recovers committed receipts and keeps --limit", async () => {
+		const root = fs.mkdtempSync(path.join(tmp, "link-home-")), ws = fs.mkdtempSync(path.join(tmp, "ws-"));
+		const app = checkout(path.join(ws, "app"), "git@github.com:Owner/App.git"), clone = checkout(path.join(ws, "app-clone"), "git@github.com:Owner/App.git"), notes = path.join(ws, "notes");
+		fs.mkdirSync(notes);
+		const state = (client, id, st) => am.writePrivate(path.join(root, "state", client, `${id}.json`), JSON.stringify(st));
+		for (const id of ["s1", "s2", "s3"]) state("claude-code", id, { epoch: "e", source: { session: id, cwd: app } });
+		state("claude-code", "s8", { epoch: "e", source: { session: "s8", cwd: clone } });
+		state("codex", "s4", { epoch: "e", source: { session: "s4", cwd: path.join(ws, "gone") } });
+		state("codex", "s5", { epoch: "e", source: { session: "s5", cwd: notes } });
+		state("codex", "s6", { epoch: "e" });
+		state("codex", "s7", { epoch: null, source: { session: "s7", cwd: app } });
+		const { plan, linkProjects, pendingIntents } = await import("./link-projects.mjs");
+		const items = await plan({ config: { capture: { workspaces: {} } }, root });
+		assert.deepEqual(items.map((i) => [i.session, i.project ?? i.reason]), [["s1", "github:owner/app"], ["s2", "github:owner/app"], ["s3", "github:owner/app"], ["s8", "github:owner/app"],
+			["s4", "cwd_gone"], ["s5", "no_project"], ["s6", "no_cwd"]]);
+		// A server that stores each committed batch's receipt and returns it for the same batch, dry run included.
+		const sent = [], events = [], linked = new Set(["session:claude-code:s1"]), receipts = new Map();
+		const idOf = (b) => JSON.stringify([b.links.run, b.links.project, b.links.sessions.map((x) => x.id).sort()]);
+		const send = Object.assign(async (body) => {
+			sent.push(body);
+			events.push(body.links.dry_run ? "dry" : "send");
+			if (body.profile === "gone") throw Object.assign(new Error("HTTP 400"), { status: 400 });
+			if (body.links.run === "link-test-expired") return { profile: "personal", replayed: true, expired: true, results: body.links.sessions.map(({ client, id }) => ({ source: `session:${client}:${id}`, status: "expired" })) };
+			const held = receipts.get(idOf(body));
+			if (held) return { ...held, replayed: true };
+			let room = body.links.max_links ?? Infinity;
+			const results = body.links.sessions.map(({ client, id }) => `session:${client}:${id}`)
+				.map((source) => ({ source, status: linked.has(source) ? "already_linked" : body.links.dry_run ? "would_link" : room-- > 0 ? "linked" : "deferred" }));
+			const out = { profile: "personal", generation: "g1", project: body.links.project, ...(body.links.dry_run ? {} : { activity_id: 7 }), results };
+			if (!body.links.dry_run) { for (const r of results) if (r.status === "linked") linked.add(r.source); receipts.set(idOf(body), out); }
+			return out;
+		}, { origin: "https://memory.example" });
+		const dry = await linkProjects({ dryRun: true, send, items, run: "link-test-0001" });
+		assert.deepEqual([dry.counts.would_link, dry.counts.already_linked, dry.counts.cwd_gone, dry.counts.no_project, dry.counts.no_cwd], [3, 1, 1, 1, 1]);
+		// One batch per checkout, each routed by its own path.
+		assert.deepEqual(sent.map((b) => [b.repo.path, b.links.sessions.map((x) => x.id)]), [[app, ["s1", "s2", "s3"]], [clone, ["s8"]]]);
+		const log = [], one = await linkProjects({ limit: 1, send, items, log: (e) => { log.push(e); events.push(e.kind); }, run: "link-test-0002" });
+		assert.deepEqual(events.slice(-4), ["dry", "intent", "send", "receipt"], "the intent is logged before the batch is sent");
+		// The real batch is pinned to the dry run's server, profile and generation, and carries no checkout path.
+		assert.deepEqual([one.counts.linked, log[0].server, sent.at(-1)], [1, "https://memory.example", { links: { run: "link-test-0002", project: "github:owner/app", sessions: [{ client: "claude-code", id: "s2" }], generation: "g1", max_links: 1 }, profile: "personal" }]);
+		// Pending intents: a committed one (its reply was lost) is recovered from the stored receipt without counting toward --limit; one past
+		// activity retention is reported expired; an uncommitted one is sent again with the remaining allowance as max_links, the Worker
+		// defers the rest, and it is reported as resent; one whose server or profile no longer takes it stays pending.
+		const intent = (id, sessions, extra = {}) => ({ kind: "intent", id, server: "https://memory.example", body: { links: { run: "link-test-0003", project: "github:owner/app", sessions: sessions.map((x) => ({ client: "claude-code", id: x })), generation: "g1" }, profile: "personal" }, ...extra });
+		const dir = fs.mkdtempSync(path.join(tmp, "link-log-"));
+		fs.writeFileSync(path.join(dir, "a.jsonl"), [log[0], intent("p:big", ["s3", "s8"]), intent("p:moved", ["s3"], { server: "https://old.example" }), { ...intent("p:old", ["s1"]), body: { ...intent("p:old", ["s1"]).body, links: { ...intent("p:old", ["s1"]).body.links, run: "link-test-expired" } } }, { ...intent("p:gone", ["s8"]), body: { ...intent("p:gone", ["s8"]).body, profile: "gone" } }].map((e) => JSON.stringify(e)).join("\n") + "\n");
+		const pending = pendingIntents(dir);
+		assert.deepEqual(pending.map((p) => p.id), ["link-test-0002:1", "p:big", "p:moved", "p:old", "p:gone"]);
+		const before = sent.length;
+		const r = await linkProjects({ limit: 1, send, items: [], pending, run: "link-test-0004" });
+		assert.deepEqual([r.counts.recovered, r.counts.expired, r.counts.linked, r.counts.resent, r.counts.deferred, r.counts.blocked], [1, 1, 1, 1, 1, 2]);
+		assert.deepEqual(r.batches.map((b) => [b.id, b.recovered ?? b.resent ?? b.expired ?? null, b.linked]),
+			[["link-test-0002:1", true, ["session:claude-code:s2"]], ["p:old", true, []], ["p:big", true, ["session:claude-code:s3"]]]);
+		assert.deepEqual(sent.slice(before).filter((b) => !b.links.dry_run).map((b) => b.links.max_links), [1], "the only real send carries the remaining allowance");
+		// A --limit above the Worker's per-call maximum: the resend's max_links stays within 25.
+		const wide = intent("p:wide", ["s8"]), widened = sent.length;
+		await linkProjects({ limit: 30, send, items: [], pending: [wide], run: "link-test-0005" });
+		assert.deepEqual(sent.slice(widened).filter((b) => !b.links.dry_run).map((b) => b.links.max_links), [25]);
+		assert.equal((await linkProjects({ limit: 5, send, items })).counts.linked, 0);
+	});
+
 	it("sends project and workspace on every batch of a tagged session, and an untagged session keeps the old body", async () => {
 		const ws = fs.mkdtempSync(path.join(tmp, "ws-"));
 		const app = checkout(path.join(ws, "app"), "https://github.com/Owner/App.git");

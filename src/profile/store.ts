@@ -2,7 +2,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Fail, fail, ok, type FactReport, type KnowledgeArgs, type Outcome, type ReadQuery, type RecallPage, type UploadArgs, type WriteCommand, type WriteContext } from "../domain/types";
 import { factEfficiency, factHealth, factPruneStep, factScrubStep, heldFacts, injectableFacts, listFacts, renderFactBlock, type FactListQuery } from "./facts";
-import { requestHash } from "../domain/ids";
+import { requestHash, sha256 } from "../domain/ids";
 import { migrate, nextSeq } from "../storage";
 import { EMBED_MODEL, embedStep, embeddingsOn, namespaceOf, SEMANTIC_MS, vectorId } from "./index";
 import { goalMetrics } from "./metrics";
@@ -46,6 +46,7 @@ export { embeddingsOn, SEMANTIC_MS } from "./index";
 export { corpusFiles, corpusFilesSql } from "./insights";
 export { APPEND_MAX, NOTE_MAX } from "./write";
 export { factRoute, REPO_KEY, SESSION_REF } from "./facts";
+export { remoteProjectKey, sessionKey } from "./capture";
 export type { ImportStep } from "./import";
 export type { OpOutcome } from "./maintenance";
 export { EDGE_ROWS, LEVEL_NODES, newBudget, REL_CLASS, type Budget, type GraphLink, type NodeRef, type NodeSummary } from "./graph";
@@ -98,8 +99,31 @@ export interface RestoredPage {
 /** The account or the local closed marker refused this generation during an alarm; `retry` when it was an account recovery. */
 class Stopped { constructor(readonly retry: boolean) {} }
 
+/**
+ * A project link request (linkProject): captured sessions by key (`session:<client>:<id>`), all to the one raw project key. `run`
+ * names an owner backfill: its writes get request ids of their own and it skips sessions already tagged with a project.
+ */
+export interface ProjectLinkRequest { project: string | undefined; sources: string[]; platform: string; routedBy: string; run?: string; dryRun?: boolean; maxLinks?: number }
+export type ProjectLinkStatus = "linked" | "would_link" | "already_linked" | "other_project" | "deferred" | "not_found" | "skipped" | "expired";
+export interface ProjectLinkResult {
+	project: string | null; activity_id?: number; project_activity_id?: number; creates_project?: true;
+	/** A stored backfill receipt returned verbatim, and whether its activities were undone since. */
+	replayed?: true; undone?: { activity: boolean; project_activity?: boolean }; expired?: true;
+	results: { source: string; status: ProjectLinkStatus; reason?: string }[];
+}
+
 /** profile_meta key prefix of a capture-created project still owed its account registration (linkProject). */
 const REGISTER = "capture-register:";
+/**
+ * profile_meta key prefix of a committed backfill batch's receipt (linkProject), keyed by a digest of its run, key and sorted
+ * sessions. It holds only ids, statuses and its time, so it is kept: the origin wipe deletes one naming a purged node (wipe.ts),
+ * and once housekeeping has expired its activity a replay answers `expired` without writing.
+ */
+const RECEIPT = "link-receipt:";
+/** `stamps`: each activity's `at`, since a later activity can reuse an expired one's id. */
+interface Receipt { at: string; statuses: ProjectLinkStatus[]; activity_id: number; project_activity_id?: number; stamps: string[]; nodes: string[] }
+/** The write budget of one backfill transaction, and the share the link write and receipt keep while the project is created. */
+const LINK_BUDGET = 1_000, LINK_RESERVE = 400;
 /** Rows one link pass drains, so a lasting account failure never makes every capture retry an unbounded backlog. */
 const REGISTER_BATCH = 20;
 
@@ -595,43 +619,85 @@ export class ProfileStore extends DurableObject<Env> {
 			this.bind(who);
 			const out = this.metered(ingest(this.ctx.storage, who, batch));
 			// Best effort after the digests are held: a failed link never fails the capture, and the session's next batch retries it.
-			try { await this.linkProject(who, batch); } catch (e) { if (!(e instanceof Fail)) console.error("capture project link failed", e); }
+			try { await this.linkProject(who, { project: batch.project, sources: [sessionKey(batch.session)], platform: "capture", routedBy: "capture" }); } catch (e) { if (!(e instanceof Fail)) console.error("capture project link failed", e); }
 			if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 60_000);
 			return ok(out);
 		} catch (e) { if (e instanceof Fail) return { ok: false, error: e.failure }; throw e; }
 	}
 
 	/**
-	 * Project tagging: the captured session's part_of link to the GitHub project its checkout belongs to, through record_knowledge's
-	 * write (activity, undo) as actor index. The link goes to an active node with the key (GitHub keys match
-	 * case-insensitively; an exact-case key wins, then the earliest), so a retired fixture under another casing never takes it. The
-	 * project node is created only when no active node carries the key, and not while an inactive node holds the exact key. It is
-	 * never rewritten here: the command is planned again after the last await, right before the
-	 * synchronous write, so a project the owner created meanwhile is linked, not overwritten. A work project's name guards me first,
-	 * as a work upload's does. Nothing is written once the session already has a current part_of link to it, so most batches cost one
-	 * read. The request id is stable per profile, session and key, so a retried batch replays. A fixture or malformed key, or a key
-	 * held by another kind, links nothing. A created project's account registration is a durable obligation (REGISTER rows), retried
-	 * on every later batch until it succeeds, without holding up the digests.
+	 * Project tagging: captured sessions' part_of link to the GitHub project their checkout belongs to, through record_knowledge's
+	 * write (activity, undo) as actor index. Capture links its batch's session; the owner's backfill (`run`) links up to 25
+	 * already-captured sessions in one write, so one undo of that activity removes exactly the links it added. The link goes to an
+	 * active node with the key (GitHub keys match case-insensitively; an exact-case key wins, then the earliest), so a retired fixture
+	 * under another casing never takes it. The project node is created only when no active node carries the key, and not while an
+	 * inactive node holds the exact key; a backfill creates it in an activity of its own, so undoing a batch never needs to remove a
+	 * project that later records use. It is never rewritten here: the command is planned again after the last await, inside the
+	 * synchronous transaction that writes, so a project the owner created meanwhile is linked, not overwritten. A work project's name
+	 * guards me first, as a work upload's does. Nothing is written for a session that already has a current link to it, so most
+	 * batches cost one read; a backfill also leaves a session tagged with another project alone (`other_project`). Capture's request
+	 * id is stable per profile, session and key, so a retried batch replays. A backfill batch that writes stores a receipt (RECEIPT:
+	 * statuses and ids only, keyed by a digest of its run, key and session list) in the same transaction and write budget as the
+	 * project and link activities, and every later call with that identity, dry run included, gets those statuses with its undo
+	 * state (or `expired` once the activity is gone), before planning and again after the last await. `maxLinks` caps the links of
+	 * one call; the rest are `deferred`. A fixture or malformed key, or a key held by another kind, links
+	 * nothing. A created project's account registration is a durable obligation (REGISTER rows), retried on every later batch until
+	 * it succeeds, without holding up the digests. `dryRun` only reads.
 	 */
-	private async linkProject(who: Who, batch: IngestBatch): Promise<void> {
-		try { await this.registerPending(who); } catch (e) { if (!(e instanceof Fail)) console.error("capture project registration failed", e); }
-		const key = captureProjectKey(batch.project), sql = this.ctx.storage.sql;
-		if (!key || who.profile === "me") return;
+	private async linkProject(who: Who, req: ProjectLinkRequest): Promise<ProjectLinkResult> {
+		if (!req.dryRun) try { await this.registerPending(who); } catch (e) { if (!(e instanceof Fail)) console.error("capture project registration failed", e); }
+		const key = captureProjectKey(req.project), sql = this.ctx.storage.sql;
+		const skipped = (reason: string): ProjectLinkResult => ({ project: key, results: req.sources.map((source) => ({ source, status: "skipped" as const, reason })) });
+		if (!key) return skipped("not_a_project");
+		if (who.profile === "me") return skipped("me");
+		// The receipt holds no session keys, repo names or paths: statuses in sorted-source order, activity ids, the node ids it linked.
+		const sorted = [...req.sources].sort();
+		const digest = req.run ? sha256(JSON.stringify({ run: req.run, key, sources: sorted })).slice(0, 32) : null;
+		const held = (): ProjectLinkResult | null => {
+			const row = digest ? sql.exec<{ value: string }>("SELECT value FROM profile_meta WHERE key = ?", `${RECEIPT}${digest}`).toArray()[0] : undefined;
+			if (!row) return null;
+			const v = JSON.parse(row.value) as Receipt;
+			const activity = (id: number | undefined, at: string | undefined) => id === undefined ? undefined
+				: sql.exec<{ undone_by: number | null }>("SELECT undone_by FROM activity WHERE id = ? AND at = ?", id, at ?? "").toArray()[0];
+			const a = activity(v.activity_id, v.stamps?.[0]), p = activity(v.project_activity_id, v.stamps?.[1]);
+			// Past activity retention (or a rewound restore of it) the receipt has nothing to undo: say so rather than replay ids.
+			if (!a) return { project: key, replayed: true, expired: true, results: req.sources.map((source) => ({ source, status: "expired" as const })) };
+			const status = new Map(sorted.map((src, i) => [src, v.statuses[i] ?? "skipped"]));
+			return { project: key, replayed: true, activity_id: v.activity_id, ...(v.project_activity_id !== undefined ? { project_activity_id: v.project_activity_id } : {}),
+				undone: { activity: a.undone_by !== null, ...(v.project_activity_id !== undefined ? { project_activity: !p || p.undone_by !== null } : {}) },
+				results: req.sources.map((source) => ({ source, status: status.get(source)! })) };
+		};
+		const before = held();
+		if (before) return before;
 		const repo = key.slice("github:".length), node = { kind: "project" as const, key, name: repo };
 		const plan = () => {
-			const session = sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = ? AND kind = 'session' AND status = 'active'", sessionKey(batch.session)).toArray()[0]?.id;
 			const project = sql.exec<{ id: string; kind: string }>("SELECT id, kind FROM nodes WHERE key = ? COLLATE NOCASE AND status = 'active' ORDER BY key = ? DESC, rowid LIMIT 1", key, key).toArray()[0];
-			if (!session || (project && project.kind !== "project")) return null;
+			if (project && project.kind !== "project") return "key_kind_conflict";
 			// An inactive node holding this exact key blocks a new one (nodes_key) and the knowledge write would rewrite it: link nothing.
-			if (!project && sql.exec("SELECT 1 FROM nodes WHERE key = ? AND status <> 'moved'", key).toArray().length) return null;
-			if (project && sql.exec("SELECT 1 FROM edges WHERE src = ? AND rel = 'part_of' AND dst = ? AND dst_profile = '' AND ended_at IS NULL", session, project.id).toArray().length) return null;
-			const args: KnowledgeArgs = { request_id: `capture-project:${who.profile}:${session}:${key}`, ...(project ? {} : { nodes: [node] }),
-				edges: [{ from: { id: session }, rel: "part_of", to: project ? { id: project.id } : { ref: 0 }, reason: "Captured session ran in a checkout of this GitHub repository",
-					evidence: [{ kind: "session", ref: sessionKey(batch.session), note: "client-reported git origin of the session's working directory" }] }] };
-			return { args, creates: !project };
+			if (!project && sql.exec("SELECT 1 FROM nodes WHERE key = ? AND status <> 'moved'", key).toArray().length) return "project_inactive";
+			const results = req.sources.map((source) => {
+				const id = sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = ? AND kind = 'session' AND status = 'active'", source).toArray()[0]?.id;
+				const tagged = id ? sql.exec<{ id: string }>(`SELECT p.id FROM edges e JOIN nodes p ON p.id = e.dst WHERE e.src = ? AND e.rel = 'part_of' AND e.dst_profile = ''
+					AND e.ended_at IS NULL AND p.kind = 'project' AND p.status = 'active'`, id).toArray().map((r) => r.id) : [];
+				const status = !id ? "not_found" as const : project && tagged.includes(project.id) ? "already_linked" as const : req.run && tagged.length ? "other_project" as const : "pending" as const;
+				return { source, id, status };
+			});
+			// max_links caps what this call links; the rest wait for a later batch.
+			let room = req.maxLinks ?? Infinity;
+			for (const r of results) if (r.status === "pending" && room-- <= 0) (r as { status: string }).status = "deferred";
+			const todo = results.filter((r) => r.status === "pending").map((r) => r.id!);
+			if (!todo.length) return { results, creates: false, args: null, projectId: project?.id };
+			const args: KnowledgeArgs = { request_id: digest ? `project-links:${digest}` : `capture-project:${who.profile}:${todo[0]}:${key}`, ...(project ? {} : { nodes: [node] }),
+				edges: todo.map((id) => ({ from: { id }, rel: "part_of" as const, to: project ? { id: project.id } : { ref: 0 }, reason: "Captured session ran in a checkout of this GitHub repository",
+					evidence: [{ kind: "session" as const, ref: results.find((r) => r.id === id)!.source, note: req.run ? "the owner's backfill, from the session's recorded working directory" : "client-reported git origin of the session's working directory" }] })) };
+			return { results, creates: !project, args, projectId: project?.id };
 		};
+		const out = (p: Exclude<ReturnType<typeof plan>, string>, status: "linked" | "would_link", extra: Partial<ProjectLinkResult> = {}): ProjectLinkResult => ({ project: key, ...extra,
+			...(p.creates && p.args && status === "would_link" ? { creates_project: true as const } : {}),
+			results: p.results.map(({ source, status: s }) => ({ source, status: s === "pending" ? status : s })) });
 		const first = plan();
-		if (!first) return;
+		if (typeof first === "string") return skipped(first);
+		if (!first.args || req.dryRun) return out(first, "would_link");
 		const created = writeIds(who, { op: "knowledge", args: { nodes: [node] } });
 		if (first.creates && who.profile === "work") {
 			const added = await (this.env.ACCOUNT.get(this.env.ACCOUNT.idFromName(who.userId)) as unknown as Pick<import("../account/store").AccountStore, "admin">)
@@ -639,17 +705,61 @@ export class ProfileStore extends DurableObject<Env> {
 			if (!added.ok) throw new Fail(added.error);
 		}
 		await this.access(who, first.creates ? created : []);
-		// No await from here to the write. A project that disappeared meanwhile had no terms or access check; the next batch plans again.
-		const now = plan();
-		if (!now || (now.creates && !first.creates)) return;
-		// Outside runWrite's transaction: a row whose write then rolls back names no active node, and the next drain clears it.
-		// Each obligation gets a fresh value (time, nonce), so a drain that began before it can never acknowledge it.
-		if (now.creates) sql.exec("INSERT INTO profile_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-			`${REGISTER}${created[0]}`, `${new Date().toISOString()} ${crypto.randomUUID()}`);
-		const out = this.metered(runWrite(this.ctx.storage, who, { op: "knowledge", args: now.args }, { actor: "index", platform: "capture", routedBy: "capture", userId: who.userId,
-			payloadHash: requestHash("knowledge", now.args as unknown as Record<string, unknown>) }));
-		if (now.creates) await this.registerPending(who);
-		if (out.embedDue && embeddingsOn(this.env) && ((await this.ctx.storage.getAlarm()) ?? Infinity) > Date.now() + 1_000) await this.ctx.storage.setAlarm(Date.now());
+		// No await from here to the commit. A project that disappeared meanwhile had no terms or access check; the next batch plans again.
+		// One transaction holds the project's activity, the links' activity and the receipt, so none of them commits without the others.
+		// One budget for the whole transaction, receipt included: the project write runs as if the link write's reserve were spent, so
+		// its mention resolution leaves room (the rest stay recorded for later), and the link write starts where it ended.
+		let used = 0;
+		const charge = (rows: number) => { used += rows; if (used > LINK_BUDGET) throw Fail.of("size_budget", "one write may touch at most 1,000 rows and 1 MB (UTF-8)"); };
+		const write = (args: KnowledgeArgs, reserve = 0) => {
+			const w = runWrite(this.ctx.storage, who, { op: "knowledge", args }, { actor: "index", platform: req.platform, routedBy: req.routedBy,
+				userId: who.userId, payloadHash: requestHash("knowledge", args as unknown as Record<string, unknown>), budgetUsed: used + reserve });
+			used = Math.max(used, (w.rows ?? used + reserve) - reserve);
+			return w;
+		};
+		const done = this.metered(this.ctx.storage.transactionSync(() => {
+			const again = held();
+			if (again) return { result: again, creates: false, embedDue: false };
+			let now = plan();
+			if (typeof now === "string") return { result: skipped(now), creates: false, embedDue: false };
+			if (!now.args || (now.creates && !first.creates)) return { result: out(now, "would_link"), creates: false, embedDue: false };
+			const creates = now.creates;
+			// A row whose write then rolls back goes with it; each obligation gets a fresh value (time, nonce), so a drain that began
+			// before it can never acknowledge it.
+			if (creates) charge(sql.exec("INSERT INTO profile_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				`${REGISTER}${created[0]}`, `${new Date().toISOString()} ${crypto.randomUUID()}`).rowsWritten);
+			let projectActivity: unknown;
+			if (creates && digest) {
+				projectActivity = write({ request_id: `project-links:${digest}:project`, nodes: [node] }, LINK_RESERVE).result.activity_id;
+				now = plan();
+				if (typeof now === "string" || !now.args) throw Fail.of("revision_conflict", "the backfill's project changed while it was created; run the batch again");
+			}
+			const linkedIds = now.results.filter((r) => r.status === "pending").map((r) => r.id!);
+			const w = write(now.args!);
+			const result = out(now, "linked", { ...(typeof w.result.activity_id === "number" ? { activity_id: w.result.activity_id } : {}),
+				...(typeof projectActivity === "number" ? { project_activity_id: projectActivity } : {}) });
+			if (digest) {
+				const status = new Map(result.results.map((r) => [r.source, r.status]));
+				const stamp = (id: number | undefined) => id === undefined ? [] : [String(sql.exec("SELECT at FROM activity WHERE id = ?", id).one().at)];
+				const receipt: Receipt = { at: new Date().toISOString(), statuses: sorted.map((src) => status.get(src)!), activity_id: result.activity_id!,
+					...(result.project_activity_id !== undefined ? { project_activity_id: result.project_activity_id } : {}),
+					stamps: [...stamp(result.activity_id), ...stamp(result.project_activity_id)], nodes: [...linkedIds, now.projectId ?? created[0]!] };
+				charge(sql.exec("INSERT INTO profile_meta (key, value) VALUES (?, ?)", `${RECEIPT}${digest}`, JSON.stringify(receipt)).rowsWritten);
+			}
+			return { result, creates, embedDue: w.embedDue };
+		}));
+		if (done.creates) await this.registerPending(who);
+		if (done.embedDue && embeddingsOn(this.env) && ((await this.ctx.storage.getAlarm()) ?? Infinity) > Date.now() + 1_000) await this.ctx.storage.setAlarm(Date.now());
+		return done.result;
+	}
+
+	/** The owner's backfill of captured sessions (POST /v1/ingest `links`): see linkProject. A dry run binds read-only. */
+	async linkProjects(who: Who, req: ProjectLinkRequest): Promise<Outcome<ProjectLinkResult>> {
+		try {
+			await this.access(who);
+			this.bind(who, req.dryRun === true);
+			return ok(await this.linkProject(who, req));
+		} catch (e) { if (e instanceof Fail) return { ok: false, error: e.failure }; throw e; }
 	}
 
 	/**

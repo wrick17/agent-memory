@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Agent Memory local CLI (section 10): `hook <client>`, `run [--scheduled]`, `install`, `eval`, `replay`, `backfill`, `doctor` and
-// `corpus-upload`. Node 24, no dependencies.
+// Agent Memory local CLI (section 10): `hook <client>`, `run [--scheduled]`, `install`, `eval`, `replay`, `backfill`, `link-projects`, `doctor`
+// and `corpus-upload`. Node 24, no dependencies.
 // Reads transcripts completely on this machine and uploads only bounded, redacted digests.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -1970,8 +1970,8 @@ const CORPUS_LOCAL = ["corpus-cli.mjs", "corpus-git.mjs", "corpus-judgment.mjs",
 const CORPUS_DOMAIN = ["personal.ts", "redact.ts"];
 // replay's import closure: replay.mjs imports transcript-full.mjs, which imports ./agent-memory.mjs; the player is read as bytes.
 const REPLAY_LOCAL = ["replay.mjs", "transcript-full.mjs", "replay-player.js"];
-// Local operations: the daily job (launchd.mjs, imported here), the status report sent after each run, doctor and backfill.
-const LO_LOCAL = ["launchd.mjs", "status.mjs", "doctor.mjs", "backfill.mjs"];
+// Local operations: the daily job (launchd.mjs, imported here), the status report sent after each run, doctor, backfill and link-projects.
+const LO_LOCAL = ["launchd.mjs", "status.mjs", "doctor.mjs", "backfill.mjs", "link-projects.mjs"];
 // The eval command and its scorer.
 const EVAL_LOCAL = ["eval.mjs", "eval-score.mjs"];
 // Repo facts: digest primitives, detectors, the per-session client and synthesis (imported by run) and SessionStart injection.
@@ -2036,10 +2036,10 @@ export function install({ server = "https://memory.wrick17.com", platform = proc
 // ---------- CLI ----------
 
 export const USAGE = "usage: agent-memory hook <claude-code|codex> | run [--scheduled] | install | eval --cases FILE --profile P [--channels lexical|vector|hybrid] [--k N] [--out FILE] [--write-baseline FILE] | eval export-candidates --profile P --out FILE | replay [--list] [--session ID] [--port N]"
-	+ " | backfill [--client claude-code|codex] [--since 30d] | doctor | status [--json] | corpus-upload (--db FILE … | --git CHECKOUT[,…] …): run `agent-memory <command> --help` for its options\n";
+	+ " | backfill [--client claude-code|codex] [--since 30d] | link-projects [--dry-run] [--limit N] [--confirm-backup] | doctor | status [--json] | corpus-upload (--db FILE … | --git CHECKOUT[,…] …): run `agent-memory <command> --help` for its options\n";
 
 /** v2 commands: each module's main(argv, prog) resolves to the exit code. replay keeps its own branch below. */
-const COMMANDS = { eval: "./eval.mjs", backfill: "./backfill.mjs", doctor: "./doctor.mjs" };
+const COMMANDS = { eval: "./eval.mjs", backfill: "./backfill.mjs", doctor: "./doctor.mjs", "link-projects": "./link-projects.mjs" };
 
 /**
  * UserPromptSubmit: the only hook that may wait on the network. Off unless inject.enabled; prints at most the client's

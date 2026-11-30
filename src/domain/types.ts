@@ -335,6 +335,10 @@ export interface WriteContext {
 	refresh?: { claim_id: string; part: number; device_id: string };
 	/** Required on every write to `me`: whether the caller named `me` itself. Checked after a committed replay, before any change. */
 	meGuard?: { explicit: boolean };
+	/** Rows an enclosing transaction already wrote, charged to this write's budget first (#139's backfill shares one budget). */
+	budgetUsed?: number;
+	/** #139: the normalized `github:<owner>/<repo>` key of the writing agent's repo; a saved or appended journal relates_to that active project in the same write. */
+	project?: string;
 }
 
 export interface Identity { memory_id?: string; name?: string; scope?: string; type?: MemoryType }
