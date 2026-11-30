@@ -108,6 +108,21 @@ export function exclusive<T>(storage: DurableObjectStorage, fn: () => Promise<T>
 	return run;
 }
 
+/**
+ * exclusive with bounded admission, for callers that must not queue without end behind exports (the account's export gate):
+ * when every earlier call has not settled within `ms`, it answers a retryable busy and `fn` never runs. Once admitted, `fn`
+ * holds the lock to its end, so an export stays registered until it can no longer publish.
+ */
+export function admit<T>(storage: DurableObjectStorage, fn: () => Promise<Outcome<T>>, ms = DRAIN_MS): Promise<Outcome<T>> {
+	let late = false, timer: ReturnType<typeof setTimeout> | undefined;
+	const busy = fail("busy", "another export, wipe or restore is running; try again shortly", { reason: "export_lock_busy" });
+	const run = exclusive(storage, async (): Promise<Outcome<T>> => { if (late) return busy; clearTimeout(timer); return fn(); });
+	return Promise.race([run, new Promise<Outcome<T>>((done) => { timer = setTimeout(() => { late = true; done(busy); }, ms); })]);
+}
+
+/** The ids of the snapshot exports running in this isolate, per store object: their export_live markers are not orphans. */
+const running = new WeakMap<object, Set<string>>();
+
 /** Stop checks of a snapshot export: `copy` before the copy is taken; `publish` before the manifest and again after it lands, before retention. */
 export interface ExportStops { copy?: () => string | null; publish?: () => string | null }
 
@@ -127,6 +142,8 @@ export async function exportHeld(storage: DurableObjectStorage, env: Env, spec: 
 	const inFlight: Promise<unknown>[] = [], sql = storage.sql;
 	const at = new Date().toISOString(), id = `${at.replace(/[-:.]/g, "")}-${crypto.randomUUID().slice(0, 8)}`, prefix = `exports/${spec.store}/${id}/`;
 	let snap: { table: string; copy: string }[] = [], seq = 0, schema = 0;
+	const mine = running.get(storage) ?? new Set<string>();
+	running.set(storage, mine.add(id));
 	try {
 		// Everything up to the copy is synchronous: the copy is the state at `seq`.
 		const why = stops.copy?.() ?? stops.publish?.();
@@ -135,6 +152,9 @@ export async function exportHeld(storage: DurableObjectStorage, env: Env, spec: 
 			dropSnapshots(sql); // an interrupted export's copy
 			seq = writeSeq(sql, spec.metaTable);
 			schema = Number(sql.exec<{ value: string }>(`SELECT value FROM ${spec.metaTable} WHERE key = 'schema_version'`).one().value);
+			// Registered durably before the first put and cleared once every put has settled: a marker left behind means a reset
+			// cut this export off with writes perhaps still in flight, which dropCancelled fences and deletes.
+			sql.exec(`INSERT OR REPLACE INTO ${spec.metaTable} (key, value) VALUES (?, ?)`, `export_live:${id}`, spec.store);
 			snap = exportTables(sql, spec).map((table, i) => {
 				const { order, hidden } = orderOf(sql, table), copy = `${SNAP}${i}`;
 				// A new table's rowids count up from 1 in insertion order, so the copy's rowid is its row's place in export order.
@@ -190,7 +210,8 @@ export async function exportHeld(storage: DurableObjectStorage, env: Env, spec: 
 		const manifest: Manifest = { version: 1, id, store: spec.store, userId: spec.userId, ...(spec.profile ? { profile: spec.profile, generation: spec.generation! } : {}),
 			schema_version: schema, seq, at, counts, chunks };
 		const mk = `${prefix}manifest.enc`;
-		await env.BACKUPS.put(mk, await seal(key, mk, JSON.stringify(manifest)));
+		// Create-only: a fence dropCancelled put here for this id, after a reset, keeps the manifest from ever landing.
+		if (!(await env.BACKUPS.put(mk, await seal(key, mk, JSON.stringify(manifest)), { onlyIf: { etagDoesNotMatch: "*" } }))) return fail("unavailable", "this export was fenced after a reset");
 		// A close that landed during the manifest put: this export goes before retention could drop an older one for it.
 		const late = stops.publish?.();
 		if (late) return await abandon(late);
@@ -202,7 +223,9 @@ export async function exportHeld(storage: DurableObjectStorage, env: Env, spec: 
 		if (e instanceof Fail) return { ok: false, error: e.failure };
 		return fail("unavailable", `export failed: ${(e as Error).message}`);
 	} finally {
-		try { dropSnapshots(sql); } catch { /* a cleared store has none; the next export drops any left */ }
+		// Every put has settled here (awaited, or allSettled above), so the export no longer needs its durable registration.
+		try { dropSnapshots(sql); sql.exec(`DELETE FROM ${spec.metaTable} WHERE key = ?`, `export_live:${id}`); } catch { /* a cleared store has neither */ }
+		mine.delete(id);
 	}
 }
 
@@ -323,6 +346,22 @@ export async function drainExports(storage: DurableObjectStorage, env: Env, meta
 }
 
 /**
+ * An export_live marker of no export running in this isolate belongs to an export a reset cut off, and a put it sent may still
+ * land. Its manifest key is fenced first (create-only, so a late manifest put fails), then its other objects go. A manifest already
+ * there means it published before the reset: complete, it stays.
+ */
+export async function fenceOrphans(storage: DurableObjectStorage, env: Env, metaTable: string): Promise<void> {
+	for (const m of storage.sql.exec<{ key: string; value: string }>(`SELECT key, value FROM ${metaTable} WHERE key LIKE 'export\\_live:%' ESCAPE '\\'`).toArray()) {
+		const id = m.key.slice("export_live:".length), mk = `exports/${m.value}/${id}/manifest.enc`;
+		if (running.get(storage)?.has(id)) continue;
+		if (await env.BACKUPS.put(mk, "", { onlyIf: { etagDoesNotMatch: "*" }, customMetadata: { fence: "1" } }) || (await env.BACKUPS.head(mk))?.customMetadata?.fence) {
+			await dropExportId(env, m.value, id, true);
+		}
+		storage.sql.exec(`DELETE FROM ${metaTable} WHERE key = ?`, m.key);
+	}
+}
+
+/**
  * Deletes the objects of every cancelled or abandoned export recorded in the store, after any in-flight step has settled, and
  * consumes each marker only after its objects are gone; a failure keeps the remaining markers for the next run.
  */
@@ -331,6 +370,7 @@ export async function dropCancelled(storage: DurableObjectStorage, env: Env, met
 	await settleExports(storage);
 	// A cleared generation (a discarded restore, a drill's scratch) has no meta table and no marker.
 	if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", metaTable).toArray().length) return;
+	await fenceOrphans(storage, env, metaTable);
 	for (const m of sql.exec<{ key: string; value: string }>(`SELECT key, value FROM ${metaTable} WHERE key LIKE 'export\\_drop:%' ESCAPE '\\'`).toArray()) {
 		await dropExportId(env, m.value, m.key.slice("export_drop:".length));
 		sql.exec(`DELETE FROM ${metaTable} WHERE key = ?`, m.key);
@@ -517,7 +557,8 @@ async function exportsOf(env: Env, store: string): Promise<{ id: string; complet
 		cursor = page.truncated ? page.cursor : undefined;
 	} while (cursor);
 	ids.sort();
-	return Promise.all(ids.map(async (id) => ({ id, complete: (await env.BACKUPS.head(`exports/${store}/${id}/manifest.enc`)) !== null })));
+	// A fence at the manifest key (dropCancelled) marks an export a reset cut off: never complete.
+	return Promise.all(ids.map(async (id) => { const h = await env.BACKUPS.head(`exports/${store}/${id}/manifest.enc`); return { id, complete: h !== null && !h.customMetadata?.fence }; }));
 }
 
 /** Deletes every export older than the second newest complete one, complete or not. */
@@ -529,12 +570,13 @@ async function retain(env: Env, store: string): Promise<void> {
 	for (const e of all.filter((x) => x.id < oldestKept)) await dropExportId(env, store, e.id);
 }
 
-/** Deletes one export of a store, complete or not. Only under `exports/<store>/<id>/`. */
-export async function dropExportId(env: Env, store: string, id: string): Promise<void> {
+/** Deletes one export of a store, complete or not. Only under `exports/<store>/<id>/`. `fenced`: its manifest key, a fence, stays. */
+export async function dropExportId(env: Env, store: string, id: string, fenced = false): Promise<void> {
 	let cursor: string | undefined;
 	do {
 		const page = await env.BACKUPS.list({ prefix: `exports/${store}/${id}/`, ...(cursor ? { cursor } : {}) });
-		if (page.objects.length) await env.BACKUPS.delete(page.objects.map((o) => o.key));
+		const keys = page.objects.map((o) => o.key).filter((k) => !fenced || !k.endsWith("/manifest.enc"));
+		if (keys.length) await env.BACKUPS.delete(keys);
 		cursor = page.truncated ? page.cursor : undefined;
 	} while (cursor);
 }
@@ -560,7 +602,7 @@ export async function readManifest(env: Env, store: string, id: string, userId: 
 		const chosen = id === "latest" ? (await listExports(env, store)).at(-1) : id;
 		if (!chosen) return fail("not_found", `no complete export of ${store}`);
 		const mk = `exports/${store}/${chosen}/manifest.enc`, obj = await env.BACKUPS.get(mk);
-		if (!obj) return fail("not_found", `export ${chosen} of ${store} has no manifest`);
+		if (!obj || obj.customMetadata?.fence) return fail("not_found", `export ${chosen} of ${store} has no manifest`);
 		const m = JSON.parse(await unseal(await backupKey(env), mk, new Uint8Array(await obj.arrayBuffer()))) as Manifest;
 		if ((m.version !== 1 && m.version !== 2) || m.id !== chosen || m.store !== store || m.userId !== userId) return fail("validation", "export manifest does not match this store");
 		if (!m.chunks.every((c, i) => c.key === `exports/${store}/${chosen}/${String(i).padStart(5, "0")}.enc`)) return fail("validation", "export manifest names foreign chunks");

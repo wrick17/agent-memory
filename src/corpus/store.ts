@@ -4,7 +4,7 @@
 // generation, and nothing reopens a cleared one.
 import { DurableObject } from "cloudflare:workers";
 import { Fail, fail, ok, type Outcome, type ProfileRef } from "../domain/types";
-import { applyRows, beginExport, cancelExport, dropCancelled, exportFenced, settleExports, exportJob, exportStep, exportTables, lastExport, readChunk, readManifest, type StoreSpec } from "../backup";
+import { applyRows, beginExport, cancelExport, DRAIN_MS, dropCancelled, drainExports, exportFenced, exportJob, exportStep, exportTables, lastExport, readChunk, readManifest, type StoreSpec } from "../backup";
 import { migrate, type Migration } from "../storage";
 import { chunkHash, checkChunk as checkBulkChunk, chunkTerms as bulkTerms, FAMILIES, manifest, named, requestIdOf, SCANS, scanManifest, SEARCH_DDL, VIEWS, type Family, type Key, type Value } from "./families";
 import { get, runSql, search, type CorpusQuery, type Head } from "./query";
@@ -227,6 +227,35 @@ export class CorpusStore extends DurableObject<Env> {
 		return view(job);
 	}
 
+	/**
+	 * Internal RPC from AccountStore as a corpus restore begins, before it picks its source: this generation's export is stopped
+	 * or finished, never left running, so no later publication or keep-two retention can drop the export being restored. A job
+	 * before its cut has nothing listed and is cancelled; a publishing job may have its manifest out, so it is never cancelled
+	 * (that would delete a published backup), and never run from here either: its alarm owns publication. The restore waits for it
+	 * within one DRAIN_MS deadline, then answers busy; nothing starts another export while the restore is open.
+	 */
+	async quiesceExport(who: ProfileRef): Promise<Outcome<null>> {
+		const sql = this.ctx.storage.sql;
+		closedState(sql); // a cleared generation may have no meta table
+		const bound = sql.exec<{ key: string; value: string }>(`SELECT key, value FROM ${META} WHERE key IN ('user_id','profile','generation')`).toArray();
+		if (!bound.length) return ok(null);
+		const want: Record<string, string> = { user_id: who.userId, profile: who.profile, generation: who.generation };
+		if (bound.some((r) => r.value !== want[r.key])) return fail("validation", "corpus object identity mismatch");
+		if (exportJob(sql, META)?.phase !== "publishing" && cancelExport(this.ctx.storage, this.spec(), "a restore of this corpus began")) await this.ctx.storage.setAlarm(Date.now());
+		const start = Date.now();
+		let late = false;
+		const timer = setTimeout(() => { late = true; }, DRAIN_MS);
+		try {
+			for (;;) {
+				const d = await drainExports(this.ctx.storage, this.env, META, Math.max(1, DRAIN_MS - (Date.now() - start)));
+				if (!d.ok) return d;
+				if (!exportJob(sql, META)) return ok(null);
+				if (late) return fail("busy", "the corpus export is still publishing; try again shortly", { reason: "export_running" });
+				await new Promise((done) => setTimeout(done, 500)); // the alarm's next step publishes
+			}
+		} finally { clearTimeout(timer); }
+	}
+
 	/** This bound generation's export: every table but the stages, rowids included. */
 	private spec(): StoreSpec {
 		const m = Object.fromEntries(this.ctx.storage.sql.exec<{ key: string; value: string }>(`SELECT key, value FROM ${META} WHERE key IN ('user_id','profile','generation')`).toArray().map((r) => [r.key, r.value]));
@@ -359,7 +388,9 @@ export class CorpusStore extends DurableObject<Env> {
 			return ok({ closed: closedState(sql)! });
 		}
 		// No export put may land after this clear and the account's export deletion: a closed job's step stops and deletes first.
-		await settleExports(this.ctx.storage);
+		// Bounded, as the profile's clear: a step still running after DRAIN_MS answers busy, and the wipe's retry repeats this clear.
+		const d = await drainExports(this.ctx.storage, this.env, META);
+		if (!d.ok) return d;
 		if (sql.exec<{ key: string; value: string }>(`SELECT key, value FROM ${META} WHERE key IN ('user_id','profile','generation')`).toArray().some((r) => r.value !== want[r.key])) {
 			return { ok: false, error: { code: "validation", message: "corpus object identity mismatch" } };
 		}

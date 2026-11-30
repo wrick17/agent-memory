@@ -2,7 +2,7 @@
 // Synthetic rows only. The source is a throwaway CorpusStore SQLite, whose tables carry the retained original DDL byte for byte.
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { sha256 } from "../src/domain/ids";
 import { refresh as reviewedRefresh } from "../src/corpus/refresh";
 import type { Outcome } from "../src/domain/types";
@@ -11,7 +11,7 @@ import worker from "../src/worker";
 import { chains, refreshCorpus, seedOf } from "../local/corpus-refresh.mjs";
 // @ts-expect-error local/ is plain JavaScript without declarations
 import { uploadCorpus } from "../local/corpus-upload.mjs";
-import { call, contextFor, deviceToken, OWNER } from "./helpers";
+import { call, contextFor, deviceToken, OWNER, shortenDrain } from "./helpers";
 
 const origin = new URL(env.RESOURCE_URL).origin;
 const AS_OF = "2026-08-12T13:30:59.154Z";
@@ -391,6 +391,36 @@ describe("corpus generations and wipe", () => {
 		expect((await p.http(p.importer, "/v1/corpus/import", chunk)).status).toBe(409);
 		expect(await store.wipe({ ...p.who, generation: "other000" }, "clear")).toMatchObject({ ok: false, error: { code: "validation" } });
 		expect(await p.inCorpus((sql) => sql.exec<{ n: number }>("SELECT count(*) AS n FROM commits").one().n)).toBe(2);
+	});
+
+	it("clear answers a retryable busy while an export step of the corpus is still uploading past the bound, keeping its rows, and clears once it ends (#193)", async () => {
+		const p = await loaded();
+		const store = env.CORPUS_STORE!.get(env.CORPUS_STORE!.idFromName(`${OWNER}:${p.name}:${p.generation}`));
+		let pending = false, release!: () => void, original: Env | undefined;
+		const gate = new Promise<void>((done) => { release = done; });
+		// The real resumable export: its step's first upload waits until released.
+		await runInDurableObject(store, (instance) => {
+			const self = instance as unknown as { env: Env }, real = self.env.BACKUPS;
+			original = self.env;
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array, o?: R2PutOptions) => { if (!pending) { pending = true; await gate; } return real.put(k, v, o); } } } as unknown as Env;
+		});
+		onTestFinished(async () => { vi.restoreAllMocks(); release(); await runInDurableObject(store, (instance) => { (instance as unknown as { env: Env }).env = original!; }); });
+		expect(await store.exportNow(p.who)).toMatchObject({ ok: true, value: { state: "running" } });
+		const stepping = runDurableObjectAlarm(store);
+		for (let i = 0; i < 50 && !pending; i++) await p.inCorpus(() => null);
+		expect(pending).toBe(true);
+		expect(await store.wipe(p.who, "close")).toMatchObject({ ok: true, value: { closed: "wiping" } });
+		shortenDrain();
+		expect(await store.wipe(p.who, "clear")).toMatchObject({ ok: false, error: { code: "busy", details: { reason: "export_running" } } });
+		vi.restoreAllMocks();
+		expect(await p.inCorpus((sql) => sql.exec<{ n: number }>("SELECT count(*) AS n FROM commits").one().n)).toBe(2);
+		release();
+		await stepping;
+		expect(await store.wipe(p.who, "clear")).toMatchObject({ ok: true, value: { closed: "wiped" } });
+		await p.inCorpus((sql) => expect(sql.exec("SELECT name FROM sqlite_master").toArray()).toEqual([{ name: "corpus_store_meta" }]));
+		// The stopped export left nothing behind.
+		expect((await env.BACKUPS.list({ prefix: `exports/corpus-${p.name}/` })).objects).toEqual([]);
 	});
 });
 
