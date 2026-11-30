@@ -2,7 +2,7 @@
 // refusals that guard against data loss and stray writes. Synthetic key and data only.
 import { createExecutionContext, createScheduledController, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AccountRecovery, Recovery } from "../src/account/store";
 import { dropExportId, listExports, readChunk, readManifest, type Manifest } from "../src/backup";
 import { driveTransfer, transferPorts } from "../src/transfer";
@@ -99,24 +99,34 @@ describe("export and restore", () => {
 	it("a profile export whose serial R2 puts would outlast the 30 s pause still completes inside it, with at most six puts in flight", async () => {
 		await call(await contextFor(), "save_memory", { name: "Latency probe", type: "reference", description: "l", content: "latency body", profile: "personal" });
 		const g = await personal(), stub = env.PROFILE.get(env.PROFILE.idFromName(`${OWNER}:personal:${g}`)), filler = "x".repeat(6_000);
-		// About 37 chunks of 512 KiB: at 800 ms per put, one put at a time takes about 30 s, which resets the object.
+		// About 37 chunks of 512 KiB: at 1 s per put, one put at a time takes about 37 s, which resets the object.
 		await runInDurableObject(stub, (_i, s) => {
 			for (let i = 0; i < 2_800; i++) s.storage.sql.exec("INSERT INTO revisions (node_id, revision, op, snapshot, actor, at, seq) VALUES (?, 1, 'saved', ?, 'agent', '2026-11-04T00:00:00Z', 1)",
 				`lat-${String(i).padStart(6, "0")}`, JSON.stringify({ body: filler }));
 		});
-		let inFlight = 0, peak = 0;
+		// The tests below share this object: without this, every later export in the file carries these 17 MB (#180).
+		onTestFinished(() => runInDurableObject(stub, (_i, s) => { s.storage.sql.exec("DELETE FROM revisions WHERE node_id LIKE 'lat-%'"); }));
+		// R2 latency on a virtual clock, not real sleeps, so a busy machine cannot stretch it (#180). Each put takes LATENCY and puts
+		// complete in start order, as equal real latencies would; the clock moves only when a put completes.
+		const LATENCY = 1_000;
+		let inFlight = 0, peak = 0, clock = 0, last: Promise<unknown> = Promise.resolve();
 		const r = await runInDurableObject(stub, async (instance) => {
 			const real = env.BACKUPS, self = instance as unknown as { env: Env }, original = self.env;
 			self.env = { ...env, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
-				put: async (k: string, v: Uint8Array) => {
+				put: (k: string, v: Uint8Array) => {
 					peak = Math.max(peak, ++inFlight);
-					try { await new Promise((done) => setTimeout(done, 800)); return await real.put(k, v); } finally { inFlight--; }
+					const end = clock + LATENCY, stored = real.put(k, v), before = last;
+					return last = (async () => {
+						try { await before.catch(() => {}); return await stored; } finally { clock = Math.max(clock, end); inFlight--; }
+					})();
 				} } } as unknown as Env;
 			try { return await (instance as unknown as ProfileStore).exportNow({ userId: OWNER, profile: "personal", generation: g }); } finally { self.env = original; } // later tests share this instance
 		});
 		expect(r).toMatchObject({ ok: true, value: { rows: expect.any(Number) } });
 		if (!r.ok) return;
 		expect(r.value.chunks).toBeGreaterThan(36);
+		expect(r.value.chunks * LATENCY).toBeGreaterThan(30_000); // one put at a time would outlast the pause
+		expect(clock).toBeLessThan(30_000);
 		expect(peak).toBeGreaterThan(1);
 		expect(peak).toBeLessThanOrEqual(6);
 		const m = await readManifest(env, "profile-personal", r.value.id, OWNER);
@@ -124,7 +134,7 @@ describe("export and restore", () => {
 		// The manifest lists every chunk in order, each readable and matching its hash.
 		expect(m.value.chunks.map((c) => c.key)).toEqual(m.value.chunks.map((_c, i) => `exports/profile-personal/${r.value.id}/${String(i).padStart(5, "0")}.enc`));
 		expect((await Promise.all(m.value.chunks.map((_c, i) => readChunk(env, m.value, i)))).reduce((n, c) => n + c.rows.length, 0)).toBe(r.value.rows);
-	}, 90_000);
+	});
 
 	it("a failed chunk put ends the export only after every started put settles, so a cleanup right after leaves no late object", async () => {
 		await call(await contextFor(), "save_memory", { name: "Drain probe", type: "reference", description: "d", content: "drain body", profile: "personal" });
@@ -134,6 +144,7 @@ describe("export and restore", () => {
 			for (let i = 0; i < 800; i++) s.storage.sql.exec("INSERT INTO revisions (node_id, revision, op, snapshot, actor, at, seq) VALUES (?, 1, 'saved', ?, 'agent', '2026-11-04T00:00:00Z', 1)",
 				`drain-${String(i).padStart(6, "0")}`, JSON.stringify({ body: filler }));
 		});
+		onTestFinished(() => runInDurableObject(stub, (_i, s) => { s.storage.sql.exec("DELETE FROM revisions WHERE node_id LIKE 'drain-%'"); }));
 		for (const failing of ["first", "last"] as const) {
 			const keys: string[] = [];
 			let pending = 0;
