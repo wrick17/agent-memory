@@ -111,7 +111,27 @@ describe("export and restore", () => {
 		const tables = () => runInDurableObject(stub, (_i, s) => s.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap%'").toArray().map((t) => t.name));
 		const writeSeq = () => runInDurableObject(stub, (_i, s) => Number(s.storage.sql.exec<{ value: string }>("SELECT value FROM profile_meta WHERE key = 'write_seq'").one().value));
 		let inFlight = 0, peak = 0, during: unknown, copies: string[] = [];
+		// Each chunk put waits here until the test releases it, so puts overlap by construction, not by how fast local writes finish (#191).
+		// Nothing goes until six are held; after that, all held puts go once none has arrived for 20 ms. The timer only paces the
+		// run and drains the last puts: a correct exporter already waits at six by then, so it never changes what the assertions see.
+		const held: { go: () => void; stop: (e: Error) => void }[] = [];
+		let filled = false, broken: Error | undefined, idle: ReturnType<typeof setTimeout> | undefined;
+		const hold = () => new Promise<void>((go, stop) => {
+			if (broken) return stop(broken);
+			held.push({ go, stop });
+			filled ||= held.length >= 6;
+			clearTimeout(idle);
+			if (filled) idle = setTimeout(() => { for (const p of held.splice(0)) p.go(); }, 20);
+		});
+		onTestFinished(() => clearTimeout(idle));
 		const r = await runInDurableObject(stub, async (instance, state) => {
+			// Well under the 30 s test timeout: if six puts never reach the gate (a serial exporter, too few chunks, an early export error),
+			// every held and later put fails, so the export ends and restores this shared object's env below, and the test fails saying why.
+			const watchdog = setTimeout(() => {
+				if (filled) return;
+				broken = new Error(`only ${held.length} of 6 chunk puts reached the gate within 10 s; the exporter did not run six puts at once`);
+				for (const p of held.splice(0)) p.stop(broken);
+			}, 10_000);
 			const self = instance as unknown as { env: Env }, original = self.env, real = original.BACKUPS, who = { userId: OWNER, profile: "personal", generation: g };
 			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
 				put: async (k: string, v: Uint8Array) => {
@@ -124,17 +144,18 @@ describe("export and restore", () => {
 							during = await again.write(who, { op: "save", args: { name: "During upload", type: "reference", description: "u", content: "DURING_UPLOAD_192", request_id: crypto.randomUUID() } },
 								{ actor: "owner", platform: "test", routedBy: "explicit", payloadHash: sha256("during"), userId: OWNER });
 						}
+						if (/\/\d{5}\.enc$/.test(k)) await hold();
 						return await real.put(k, v);
 					} finally { inFlight--; }
 				} } } as unknown as Env;
-			try { return await (instance as unknown as ProfileStore).exportNow(who); } finally { self.env = original; } // later tests share this instance
+			try { return await (instance as unknown as ProfileStore).exportNow(who); } finally { clearTimeout(watchdog); self.env = original; } // later tests share this instance
 		});
+		if (broken) throw broken;
 		expect(r.ok ? r : r.error.message).toMatchObject({ ok: true, value: { rows: expect.any(Number) } });
 		if (!r.ok) return;
 		expect(during).toMatchObject({ ok: true, value: { memory_id: expect.any(String) } });
 		expect(r.value.chunks).toBeGreaterThan(36);
-		expect(peak).toBeGreaterThan(1);
-		expect(peak).toBeLessThanOrEqual(6);
+		expect(peak).toBe(6); // the exporter fills all six slots and starts no seventh while they are held
 		// The stray copy went with the new copy taken; this export's copy went when it ended.
 		expect(copies).not.toContain("export_snap_99");
 		expect(copies.length).toBeGreaterThan(0);
