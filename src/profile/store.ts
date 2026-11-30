@@ -181,14 +181,16 @@ export class ProfileStore extends DurableObject<Env> {
 		return !!me && me.userId === who.userId && me.profile === who.profile && me.generation === who.generation;
 	}
 
-	/** Internal RPC from AccountStore: this generation's encrypted export (section 18), under the bounded write pause. `preserve_existing`: skip retention for this export only. */
+	/** Internal RPC from AccountStore: this generation's encrypted export (section 18), from a synchronous snapshot copy (backup.ts exportStore). `preserve_existing`: skip retention for this export only. */
 	async exportNow(who: Who, opts: { preserve_existing?: boolean } = {}): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
 		if (!this.same(who)) return fail("not_found", "this generation holds nothing to export");
-		const sql = this.ctx.storage.sql;
-		if (sql.exec("SELECT 1 FROM profile_meta WHERE key = 'closed'").toArray().length) return fail("profile_wiped", "this profile generation is closed");
-		if (sql.exec("SELECT 1 FROM profile_meta WHERE key = 'restore_id'").toArray().length && !sql.exec("SELECT 1 FROM profile_meta WHERE key = 'restore_done'").toArray().length) return fail("busy", "this generation is being restored");
-		return this.ctx.blockConcurrencyWhile(() => exportStore(this.ctx.storage, this.env,
-			{ store: `profile-${who.profile}`, userId: who.userId, metaTable: "profile_meta", control: PROFILE_CONTROL, first: ["nodes"], profile: who.profile, generation: who.generation, ...(opts.preserve_existing === true ? { preserve: true } : {}) }));
+		const sql = this.ctx.storage.sql, has = (k: string) => sql.exec("SELECT 1 FROM profile_meta WHERE key = ?", k).toArray().length > 0;
+		if (has("closed")) return fail("profile_wiped", "this profile generation is closed");
+		if (has("restore_id") && !has("restore_done")) return fail("busy", "this generation is being restored");
+		// Rechecked before the copy and before the manifest: a wipe may close this generation while an export waits or uploads.
+		return exportStore(this.ctx.storage, this.env,
+			{ store: `profile-${who.profile}`, userId: who.userId, metaTable: "profile_meta", control: PROFILE_CONTROL, first: ["nodes"], profile: who.profile, generation: who.generation, ...(opts.preserve_existing === true ? { preserve: true } : {}) },
+			() => (!this.same(who) ? "this generation was cleared" : has("closed") ? "this profile generation is closed" : has("restore_id") && !has("restore_done") ? "this generation is being restored" : null));
 	}
 
 	/**

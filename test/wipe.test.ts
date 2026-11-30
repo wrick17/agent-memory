@@ -5,6 +5,7 @@ import { resumeTransfer } from "../src/transfer";
 // The profile wipe (section 9) on real Workers SQLite, local R2 and the Vectorize fake: synthetic fixtures only. Transfers
 // copy records out of `test` first; the wipe then closes it, purges its copies elsewhere and clears it.
 import { runInDurableObject } from "cloudflare:test";
+import type { ProfileStore } from "../src/profile/store";
 import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { accountTransfer } from "../src/account/transfers";
@@ -196,6 +197,39 @@ describe("profile wipe", () => {
 		unwrap(await r.onAccount((s) => accountTransfer(s, { op: "begin", id: "open", nodeId: rec.id, from: "test", to: "personal", caller: r.caller })));
 		expect(await wipeProfile(env, r.wipes, r.caller, "test", "test")).toMatchObject({ ok: false, error: { code: "moving" } });
 		await r.onAccount((s) => expect(s.sql.exec("SELECT status FROM profiles WHERE name = 'test'").one().status).toBe("active"));
+	});
+
+	it("an export of the wiped profile still uploading when the wipe closes it deletes its chunks before any manifest, and the clear waits for it (#192)", async () => {
+		const r = await rig(), who = r.ref("test");
+		await r.save("doomed", "test", "user", "WIPED_DURING_EXPORT_192");
+		const stub = env.PROFILE.get(env.PROFILE.idFromName(`${who.userId}:${who.profile}:${who.generation}`));
+		let id = "", close: unknown, clearing: Promise<unknown> = Promise.resolve(), cleared = false, clearedEarly = true;
+		const out = await runInDurableObject(stub, async (instance, state) => {
+			const self = instance as unknown as { env: Env }, original = self.env, real = original.BACKUPS;
+			for (const [k, v] of [["user_id", who.userId], ["profile", who.profile], ["generation", who.generation]]) state.storage.sql.exec("INSERT OR IGNORE INTO profile_meta (key, value) VALUES (?, ?)", k, v);
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array) => {
+					if (!id) {
+						id = k.split("/")[2]!;
+						// The wipe's close and clear arrive as their own requests while the first chunk uploads.
+						const again = original.PROFILE.get(original.PROFILE.idFromName(`${who.userId}:${who.profile}:${who.generation}`)) as unknown as Pick<ProfileStore, "purgeOrigin" | "exportNow">;
+						close = await again.purgeOrigin(who, { op: "close" });
+						clearing = again.purgeOrigin(who, { op: "clear" }).then((x) => { cleared = true; return x; });
+						// Refused exports as round trips, no sleeps: room for an unguarded clear to finish, which must still be waiting.
+						for (let i = 0; i < 20 && !cleared; i++) expect(await again.exportNow(who)).toMatchObject({ ok: false, error: { code: "profile_wiped" } });
+						clearedEarly = cleared;
+					}
+					return real.put(k, v);
+				} } } as unknown as Env;
+			try { return await (instance as unknown as ProfileStore).exportNow(who); } finally { self.env = original; }
+		});
+		expect(close).toMatchObject({ ok: true });
+		expect(out).toMatchObject({ ok: false, error: { code: "busy", message: expect.stringContaining("closed") } });
+		expect(await clearing).toMatchObject({ ok: true });
+		expect(clearedEarly).toBe(false);
+		expect(id).not.toBe("");
+		expect((await env.BACKUPS.list({ prefix: `exports/profile-test/${id}/` })).objects).toHaveLength(0);
+		expect(await runInDurableObject(stub, (_i, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap%'").toArray())).toEqual([]);
 	});
 });
 

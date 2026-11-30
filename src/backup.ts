@@ -1,7 +1,7 @@
-// Encrypted exports to R2 and restore from an export (section 18), first vertical. The export is the approved bounded
-// write pause: the store blocks every other event while it snapshots, so the export is the store's exact state at `seq`.
-// shortcut: profiles and the account use the whole-store pause, bounded by blockConcurrencyWhile's 30 s; upgrade them to the total-key
-// cursor export before one outgrows it. The corpus, which has outgrown it, uses the fenced resumable export (exportStep).
+// Encrypted exports to R2 and restore from an export (section 18), first vertical. A profile or account export copies every exported
+// table into snapshot tables in one synchronous transaction, the store's exact state at `seq`, then uploads from that copy while
+// writes flow; no blockConcurrencyWhile pause bounds it. The corpus, too large to copy, uses the fenced resumable export (exportStep).
+// shortcut: the copy briefly doubles the store's rows and blocks it for one synchronous copy; move a store to exportStep if that grows past a few seconds.
 import { sha256 } from "./domain/ids";
 import { Fail, fail, ok, type Outcome } from "./domain/types";
 
@@ -10,7 +10,7 @@ declare global { interface Env { BACKUP_KEY?: string } }
 export const CHUNK_ROWS = 500;
 export const CHUNK_BYTES = 512 * 1024;
 export const KEEP = 2;
-/** Workers queue a seventh connection waiting for response headers, R2 puts included; so whole-store exports overlap six puts. */
+/** Workers queue a seventh connection waiting for response headers, R2 puts included; so snapshot exports overlap six puts. */
 const PUTS = 6;
 
 /**
@@ -73,7 +73,7 @@ async function unseal(key: CryptoKey, objectKey: string, bytes: Uint8Array): Pro
 export function exportTables(sql: SqlStorage, spec: Pick<StoreSpec, "control" | "first">): string[] {
 	const all = sql.exec<{ name: string; sql: string | null }>("SELECT name, sql FROM sqlite_master WHERE type = 'table'").toArray();
 	const virtual = all.filter((t) => /^CREATE VIRTUAL/i.test(t.sql ?? "")).map((t) => t.name);
-	const names = all.map((t) => t.name).filter((n) => !n.startsWith("sqlite_") && !n.startsWith("_cf_") && n !== "__miniflare_do_name" && n !== "deleted_rows" && n !== JOURNAL
+	const names = all.map((t) => t.name).filter((n) => !n.startsWith("sqlite_") && !n.startsWith("_cf_") && n !== "__miniflare_do_name" && n !== "deleted_rows" && n !== JOURNAL && !n.startsWith(SNAP)
 		&& !spec.control.includes(n) && !virtual.some((v) => n === v || n.startsWith(`${v}_`)));
 	const first = spec.first ?? [];
 	return [...first.filter((n) => names.includes(n)), ...names.filter((n) => !first.includes(n)).sort()];
@@ -88,20 +88,49 @@ function orderOf(sql: SqlStorage, table: string): { order: string; hidden: boole
 
 const writeSeq = (sql: SqlStorage, metaTable: string) => Number(sql.exec<{ value: string }>(`SELECT value FROM ${metaTable} WHERE key = 'write_seq'`).toArray()[0]?.value ?? 0);
 
+/** Snapshot tables of a running exportStore: never exported, dropped when it ends or by the next export of the store. */
+const SNAP = "export_snap_";
+const dropSnapshots = (sql: SqlStorage) => {
+	for (const t of sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export\\_snap\\_%' ESCAPE '\\'").toArray()) sql.exec(`DROP TABLE "${t.name}"`);
+};
+
 /**
- * Run inside blockConcurrencyWhile. Reads every exported table in bounded pages, puts each encrypted chunk, then the manifest,
- * then keeps the two newest complete exports. Never throws: a throw there would reset the object.
- * Up to PUTS chunk puts overlap, so the pause lasts about chunks / 6 puts, not one put per chunk; the manifest waits for all of them.
- * shortcut: the whole export must still finish inside the 30 s pause; move profiles to the resumable export (exportStep) when one nears it.
+ * One export of a whole store, in v1 format. After any earlier export or export step of this object settles, it copies every
+ * exported table, in export order, into a snapshot table, together with `seq` and the schema version, in one synchronous
+ * transaction: no write can interleave, so the export is the store's exact state at `seq`. It then reads the copy in bounded
+ * pages while writes flow, puts each encrypted chunk (up to PUTS at once), the manifest last, and keeps the two newest complete
+ * exports. `halted` names the store's reason to stop (closed, restoring): checked before the copy and before the manifest, where
+ * a stop deletes the chunks already put. Never throws; a failure leaves no manifest, so its chunks never count as an export.
  */
-export async function exportStore(storage: DurableObjectStorage, env: Env, spec: StoreSpec): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
-	const inFlight: Promise<unknown>[] = [];
+export async function exportStore(storage: DurableObjectStorage, env: Env, spec: StoreSpec, halted: () => string | null = () => null): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
+	// Serialized with every other export of this object: the check and the registration below run in one turn.
+	for (let s = stepping.get(storage); s?.size; s = stepping.get(storage)) await Promise.allSettled([...s]);
+	const run = snapshotExport(storage, env, spec, halted), set = stepping.get(storage) ?? new Set();
+	stepping.set(storage, set.add(run));
+	const done = () => { set.delete(run); };
+	run.then(done, done);
+	return run;
+}
+async function snapshotExport(storage: DurableObjectStorage, env: Env, spec: StoreSpec, halted: () => string | null): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
+	const inFlight: Promise<unknown>[] = [], sql = storage.sql;
+	const at = new Date().toISOString(), id = `${at.replace(/[-:.]/g, "")}-${crypto.randomUUID().slice(0, 8)}`, prefix = `exports/${spec.store}/${id}/`;
+	let snap: { table: string; copy: string }[] = [], seq = 0, schema = 0;
 	try {
-		const sql = storage.sql, key = await backupKey(env), at = new Date().toISOString();
-		const id = `${at.replace(/[-:.]/g, "")}-${crypto.randomUUID().slice(0, 8)}`, prefix = `exports/${spec.store}/${id}/`;
-		const seq = writeSeq(sql, spec.metaTable);
-		const schema = Number(sql.exec<{ value: string }>(`SELECT value FROM ${spec.metaTable} WHERE key = 'schema_version'`).one().value);
-		const chunks: ChunkRef[] = [], counts: Record<string, number> = {};
+		// Everything up to the copy is synchronous: the copy is the state at `seq`.
+		const why = halted();
+		if (why) return fail("busy", why);
+		storage.transactionSync(() => {
+			dropSnapshots(sql); // an interrupted export's copy
+			seq = writeSeq(sql, spec.metaTable);
+			schema = Number(sql.exec<{ value: string }>(`SELECT value FROM ${spec.metaTable} WHERE key = 'schema_version'`).one().value);
+			snap = exportTables(sql, spec).map((table, i) => {
+				const { order, hidden } = orderOf(sql, table), copy = `${SNAP}${i}`;
+				// A new table's rowids count up from 1 in insertion order, so the copy's rowid is its row's place in export order.
+				sql.exec(`CREATE TABLE "${copy}" AS SELECT ${spec.rowid && hidden ? "rowid AS rowid, *" : "*"} FROM "${table}" ORDER BY ${order}`);
+				return { table, copy };
+			});
+		});
+		const key = await backupKey(env), chunks: ChunkRef[] = [], counts: Record<string, number> = {};
 		const put = async (c: Chunk) => {
 			const plain = JSON.stringify(c), k = `${prefix}${String(chunks.length).padStart(5, "0")}.enc`;
 			chunks.push({ key: k, table: c.table, rows: c.rows.length, sha256: sha256(plain) });
@@ -110,13 +139,12 @@ export async function exportStore(storage: DurableObjectStorage, env: Env, spec:
 			inFlight.push(p);
 			if (inFlight.length >= PUTS) await inFlight.shift();
 		};
-		for (const table of exportTables(sql, spec)) {
-			const { order, hidden } = orderOf(sql, table), cols = spec.rowid && hidden ? "rowid AS rowid, *" : "*";
+		for (const { table, copy } of snap) {
 			counts[table] = 0;
 			let columns: string[] = [], rows: unknown[][] = [], bytes = 0;
-			// The store is paused, so offset pages over a fixed order read every row exactly once.
-			for (let offset = 0; ; offset += CHUNK_ROWS) {
-				const cur = sql.exec(`SELECT ${cols} FROM "${table}" ORDER BY ${order} LIMIT ${CHUNK_ROWS} OFFSET ${offset}`);
+			// `_rowid_` is the copy's own rowid even where it holds a column named rowid.
+			for (let from = 0; ; from += CHUNK_ROWS) {
+				const cur = sql.exec(`SELECT * FROM "${copy}" WHERE _rowid_ > ? AND _rowid_ <= ? ORDER BY _rowid_`, from, from + CHUNK_ROWS);
 				columns = cur.columnNames;
 				const page = [...cur.raw()];
 				for (const row of page) {
@@ -131,7 +159,9 @@ export async function exportStore(storage: DurableObjectStorage, env: Env, spec:
 			if (rows.length) await put({ table, columns, rows });
 		}
 		await Promise.all(inFlight);
-		if (writeSeq(sql, spec.metaTable) !== seq) return fail("busy", "a write landed during the export; retry");
+		// A store closed meanwhile (a wipe) keeps no export: its chunks go before the manifest could make them one.
+		const stop = halted();
+		if (stop) { await dropExportId(env, spec.store, id); return fail("busy", stop); }
 		const manifest: Manifest = { version: 1, id, store: spec.store, userId: spec.userId, ...(spec.profile ? { profile: spec.profile, generation: spec.generation! } : {}),
 			schema_version: schema, seq, at, counts, chunks };
 		const mk = `${prefix}manifest.enc`;
@@ -139,10 +169,12 @@ export async function exportStore(storage: DurableObjectStorage, env: Env, spec:
 		if (!spec.preserve) await retain(env, spec.store);
 		return ok({ id, seq, chunks: chunks.length, rows: Object.values(counts).reduce((a, b) => a + b, 0) });
 	} catch (e) {
-		// Every started put settles before the pause lifts: one landing later could outlive a wipe's cleanup of this export.
+		// Every started put settles before this export counts as ended: one landing later could outlive a wipe's cleanup of this export.
 		await Promise.allSettled(inFlight);
 		if (e instanceof Fail) return { ok: false, error: e.failure };
 		return fail("unavailable", `export failed: ${(e as Error).message}`);
+	} finally {
+		try { dropSnapshots(sql); } catch { /* a cleared store has none; the next export drops any left */ }
 	}
 }
 
@@ -232,7 +264,7 @@ export function cancelExport(storage: DurableObjectStorage, spec: Pick<StoreSpec
 	return true;
 }
 
-/** The export steps in flight on each store object: no cleanup or clear may run under a put that can still land. */
+/** The exports (exportStore) and export steps in flight on each store object: no cleanup or clear may run under a put that can still land. */
 const stepping = new WeakMap<object, Set<Promise<unknown>>>();
 /** Waits until no export step of this store object is in flight; a step that finds its job gone has then deleted or marked its objects. */
 export async function settleExports(storage: DurableObjectStorage): Promise<void> {

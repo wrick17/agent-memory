@@ -653,7 +653,7 @@ export class AccountStore extends DurableObject<Env> {
 		return r?.results && "account" in r.results ? r.at ?? null : null;
 	}
 	private exportAccount(userId: string, preserve?: true) {
-		return this.ctx.blockConcurrencyWhile(() => exportStore(this.ctx.storage, this.env, { store: "account", userId, metaTable: "account_meta", control: READABLE_TABLES, ...(preserve ? { preserve } : {}) }));
+		return exportStore(this.ctx.storage, this.env, { store: "account", userId, metaTable: "account_meta", control: READABLE_TABLES, ...(preserve ? { preserve } : {}) });
 	}
 
 	/**
@@ -1910,7 +1910,7 @@ export class AccountStore extends DurableObject<Env> {
 		}
 		const started = Date.now(), live = () => Date.now() - started < 20_000;
 		if (r.state === "checkpoint") {
-			const cp = await this.ctx.blockConcurrencyWhile(() => exportStore(this.ctx.storage, this.env, { store: CHECKPOINT, userId, metaTable: "account_meta", control: READABLE_TABLES }));
+			const cp = await exportStore(this.ctx.storage, this.env, { store: CHECKPOINT, userId, metaTable: "account_meta", control: READABLE_TABLES });
 			if (!cp.ok) return cp;
 			this.advance(r, () => Object.assign(r, { state: "applying", checkpoint: cp.value.id, phase: "clear", next: 0, row: 0 }));
 		}

@@ -5,6 +5,7 @@ import { drainCountArchives, redactCountArchives } from "./archive-operations";
 // without touching them, and clears a wiped generation. The Worker keeps the content-free plan in R2 before any purge.
 import { archiveOperation, cancelArchivePage, nodeOperationAfter } from "./archive-operations";
 import { meGuard, namedTerm } from "../domain/guard";
+import { settleExports } from "../backup";
 import { sha256 } from "../domain/ids";
 import { Fail, ok, type Outcome } from "../domain/types";
 import { nextSeq } from "../storage";
@@ -229,6 +230,8 @@ async function clear(storage: DurableObjectStorage, env: Env, who: Who): Promise
 			after = ids.at(-1)!;
 		}
 	}
+	// No export put may land after this clear and the account's export deletion: a running export sees the close and deletes its chunks.
+	await settleExports(storage);
 	await storage.deleteAlarm();
 	await storage.deleteAll();
 	storage.sql.exec("CREATE TABLE IF NOT EXISTS profile_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
