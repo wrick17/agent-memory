@@ -38,7 +38,7 @@ import { assertOpen, purgeOrigin, type WipeOut, type WipeStep } from "./wipe";
 import { commitKey, naturalRequest, putMarker, uploadKey, uploadTerms } from "./work-upload";
 import { ackPart, assertRefreshOpen, installMirror, markRegistered, partCheck, progress, receiptSeq, sealPlan, terminal, type Binding, type PartMeta, type PartReply, type Parts, type Payload, type Terminal, type TerminalReply } from "./daily-proof";
 import { driveTransfer, resumeTransfer, transferPorts } from "../transfer";
-import { applyRows, exportStore, exportTables, readChunk, readManifest, settleExports } from "../backup";
+import { applyRows, drainExports, exportStore, exportTables, readChunk, readManifest } from "../backup";
 import { recoveryCopy, settleFacts, settleStep, undoPreflight, type RecoveryCopy, type SettleFacts, type TransferScanRow } from "./settle";
 
 // The profile module's public surface: callers outside src/profile import only from here.
@@ -195,12 +195,11 @@ export class ProfileStore extends DurableObject<Env> {
 	}
 
 	/**
-	 * Internal RPC from the wipe's export replacement: returns once every export of this object queued before it has ended
-	 * (published or deleted its objects) and any snapshot copy a reset left behind is gone, so R2 then shows what it holds.
+	 * Internal RPC from the wipe's export replacement: once every export of this object queued before it has ended (published
+	 * or deleted its objects), any snapshot copy a reset left behind is gone, and R2 then shows what it holds. Busy after a bounded wait.
 	 */
 	async exportsSettled(): Promise<Outcome<null>> {
-		await settleExports(this.ctx.storage);
-		return ok(null);
+		return drainExports(this.ctx.storage, this.env, "profile_meta");
 	}
 
 	/**

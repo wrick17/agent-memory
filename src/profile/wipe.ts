@@ -5,7 +5,7 @@ import { drainCountArchives, redactCountArchives } from "./archive-operations";
 // without touching them, and clears a wiped generation. The Worker keeps the content-free plan in R2 before any purge.
 import { archiveOperation, cancelArchivePage, nodeOperationAfter } from "./archive-operations";
 import { meGuard, namedTerm } from "../domain/guard";
-import { settleExports } from "../backup";
+import { drainExports } from "../backup";
 import { sha256 } from "../domain/ids";
 import { Fail, ok, type Outcome } from "../domain/types";
 import { nextSeq } from "../storage";
@@ -231,7 +231,8 @@ async function clear(storage: DurableObjectStorage, env: Env, who: Who): Promise
 		}
 	}
 	// No export put may land after this clear and the account's export deletion: a running export sees the close and deletes its chunks.
-	await settleExports(storage);
+	const d = await drainExports(storage, env, "profile_meta");
+	if (!d.ok) throw new Fail(d.error);
 	await storage.deleteAlarm();
 	await storage.deleteAll();
 	storage.sql.exec("CREATE TABLE IF NOT EXISTS profile_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
@@ -339,7 +340,7 @@ export async function purgeOrigin(storage: DurableObjectStorage, env: Env, who: 
 			case "close":
 				storage.transactionSync(() => sql.exec("INSERT OR REPLACE INTO profile_meta (key, value) VALUES ('closed', 'wiping')"));
 				// Acknowledged only once every running or queued export has seen the close and deleted its objects.
-				await settleExports(storage);
+				{ const d = await drainExports(storage, env, "profile_meta"); if (!d.ok) return d; }
 				return ok({ cleared: 0 });
 			case "fence": {
 				for(let limit=25;;limit=Math.floor(limit/2))try{return ok(storage.transactionSync(() => {

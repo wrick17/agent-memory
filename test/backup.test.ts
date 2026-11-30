@@ -4,7 +4,7 @@ import { createExecutionContext, createScheduledController, runDurableObjectAlar
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AccountRecovery, Recovery } from "../src/account/store";
-import { dropExportId, listExports, readChunk, readManifest, type Manifest } from "../src/backup";
+import { dropExportId, exclusive, listExports, readChunk, readManifest, type Manifest } from "../src/backup";
 import { driveTransfer, transferPorts } from "../src/transfer";
 import { settleRule, type SettleFacts } from "../src/profile/settle";
 import { canonicalJson, requestHash, sha256 } from "../src/domain/ids";
@@ -453,6 +453,25 @@ describe("export and restore", () => {
 		expect(await deviceOk(fresh.token)).toBe(false);
 		expect(await deviceOk((await deviceToken("acct-new", ["read"], ["personal"])).token)).toBe(true);
 		expect((await env.BACKUPS.list({ prefix: "exports/account-checkpoint/" })).objects).toHaveLength(0);
+	});
+
+	it("a normal export queued behind a wipe that then stops unfinished is refused once it gets the account's export lock (#192)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Queued probe", type: "reference", description: "q", content: "queued body", profile: "personal" });
+		const acct = env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER));
+		let release!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		// A wipe holding the lock, as admin's wipeProfile does.
+		await runInDurableObject(acct, (instance) => { void exclusive((instance as unknown as { ctx: DurableObjectState }).ctx.storage, () => gate); });
+		const before = await listExports(env, "profile-personal");
+		const queued = admin({ op: "export" });
+		// Round trips, no sleeps: an ungated export would have exported personal by now. It waits behind the wipe instead.
+		for (let i = 0; i < 20; i++) await admin({ op: "listExports" });
+		expect(await listExports(env, "profile-personal")).toEqual(before);
+		// The wipe stops short of done, as a failed replacement leaves it.
+		await accountSql((sql) => sql.exec("INSERT INTO wipes (profile, generations, wiped_at, node_count, marker_key, report, seq) VALUES ('ghost', '[]', '2026-11-30T00:00:00Z', 0, 'tombstones/ghost', ?, 1)", JSON.stringify({ state: "backups" })));
+		onTestFinished(() => accountSql((sql) => { sql.exec("DELETE FROM wipes WHERE profile = 'ghost'"); }));
+		release();
+		expect(await queued).toMatchObject({ ok: false, error: { code: "busy", message: expect.stringContaining("wipe") } });
 	});
 
 	it("concurrent account restore steps take one checkpoint, and an abort sent with them waits for it, rolls back and leaves no checkpoint (#192)", async () => {

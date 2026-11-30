@@ -138,7 +138,9 @@ export async function exportHeld(storage: DurableObjectStorage, env: Env, spec: 
 			snap = exportTables(sql, spec).map((table, i) => {
 				const { order, hidden } = orderOf(sql, table), copy = `${SNAP}${i}`;
 				// A new table's rowids count up from 1 in insertion order, so the copy's rowid is its row's place in export order.
-				sql.exec(`CREATE TABLE "${copy}" AS SELECT ${spec.rowid && hidden ? "rowid AS rowid, *" : "*"} FROM "${table}" ORDER BY ${order}`);
+				// The meta table's own export_* keys (drop markers, jobs) are this store's control state, never exported.
+				const own = table === spec.metaTable ? ` WHERE key NOT LIKE 'export\\_%' ESCAPE '\\'` : "";
+				sql.exec(`CREATE TABLE "${copy}" AS SELECT ${spec.rowid && hidden ? "rowid AS rowid, *" : "*"} FROM "${table}"${own} ORDER BY ${order}`);
 				return { table, copy };
 			});
 		});
@@ -171,16 +173,27 @@ export async function exportHeld(storage: DurableObjectStorage, env: Env, spec: 
 			if (rows.length) await put({ table, columns, rows });
 		}
 		await Promise.all(inFlight);
-		// A store closed meanwhile (a wipe) keeps no export: its chunks go before the manifest could make them one.
+		/**
+		 * A store closed meanwhile (a wipe) keeps no export. The exact id is recorded first and its marker goes only once every
+		 * object is deleted, so a failed delete stays for drainExports, which the close waits for.
+		 */
+		const abandon = async (why: string) => {
+			const marker = `export_drop:${id}`;
+			sql.exec(`CREATE TABLE IF NOT EXISTS ${spec.metaTable} (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`);
+			sql.exec(`INSERT OR REPLACE INTO ${spec.metaTable} (key, value) VALUES (?, ?)`, marker, spec.store);
+			await dropExportId(env, spec.store, id);
+			sql.exec(`DELETE FROM ${spec.metaTable} WHERE key = ?`, marker);
+			return fail("busy", why);
+		};
 		const stop = stops.publish?.();
-		if (stop) { await dropExportId(env, spec.store, id); return fail("busy", stop); }
+		if (stop) return await abandon(stop);
 		const manifest: Manifest = { version: 1, id, store: spec.store, userId: spec.userId, ...(spec.profile ? { profile: spec.profile, generation: spec.generation! } : {}),
 			schema_version: schema, seq, at, counts, chunks };
 		const mk = `${prefix}manifest.enc`;
 		await env.BACKUPS.put(mk, await seal(key, mk, JSON.stringify(manifest)));
 		// A close that landed during the manifest put: this export goes before retention could drop an older one for it.
 		const late = stops.publish?.();
-		if (late) { await dropExportId(env, spec.store, id); return fail("busy", late); }
+		if (late) return await abandon(late);
 		if (!spec.preserve) await retain(env, spec.store);
 		return ok({ id, seq, chunks: chunks.length, rows: Object.values(counts).reduce((a, b) => a + b, 0) });
 	} catch (e) {
@@ -290,6 +303,25 @@ export async function settleExports(storage: DurableObjectStorage): Promise<void
 	await exclusive(storage, async () => { try { dropSnapshots(storage.sql); } catch { /* a cleared store has none */ } });
 }
 
+/** How long a wipe waits for a store's exports before it answers busy and resumes later: the cron run has 15 minutes. */
+export const DRAIN_MS = 60_000;
+/**
+ * The wipe's bounded wait (close, clear, replacement): every export queued so far ends, abandoned copies go, and every recorded
+ * export_drop id is deleted. After `ms` it answers a retryable busy; the exports stay queued, tracked and recorded, and the
+ * wipe resumes from its durable state. A failed delete answers unavailable and keeps its marker.
+ */
+export async function drainExports(storage: DurableObjectStorage, env: Env, metaTable: string, ms = DRAIN_MS): Promise<Outcome<null>> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const drained = dropCancelled(storage, env, metaTable).then(() => "done" as const);
+	drained.catch(() => undefined); // a failure after the deadline is not unhandled; the next drain repeats it
+	try {
+		const r = await Promise.race([drained, new Promise<"late">((done) => { timer = setTimeout(() => done("late"), ms); })]);
+		return r === "done" ? ok(null) : fail("busy", "an export of this store is still running; continue the wipe shortly", { reason: "export_running" });
+	} catch (e) {
+		return fail("unavailable", `export cleanup failed: ${(e as Error).message}`);
+	} finally { clearTimeout(timer); }
+}
+
 /**
  * Deletes the objects of every cancelled or abandoned export recorded in the store, after any in-flight step has settled, and
  * consumes each marker only after its objects are gone; a failure keeps the remaining markers for the next run.
@@ -297,6 +329,8 @@ export async function settleExports(storage: DurableObjectStorage): Promise<void
 export async function dropCancelled(storage: DurableObjectStorage, env: Env, metaTable: string): Promise<void> {
 	const sql = storage.sql;
 	await settleExports(storage);
+	// A cleared generation (a discarded restore, a drill's scratch) has no meta table and no marker.
+	if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", metaTable).toArray().length) return;
 	for (const m of sql.exec<{ key: string; value: string }>(`SELECT key, value FROM ${metaTable} WHERE key LIKE 'export\\_drop:%' ESCAPE '\\'`).toArray()) {
 		await dropExportId(env, m.value, m.key.slice("export_drop:".length));
 		sql.exec(`DELETE FROM ${metaTable} WHERE key = ?`, m.key);
