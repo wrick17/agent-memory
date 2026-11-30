@@ -302,5 +302,12 @@ describe("a command_repair fact reads the inherited environment (PR #185 review)
 		assert.equal(D.wouldRepeat(build, set), false);
 		assert.equal(D.wouldRepeat(D.parseCommand("uv run pytest", "/repo"), unset), false);
 	});
+	it("checks the environment after the command's own inline sets and unsets (#188)", () => {
+		const set = { detector: "command_repair", literal: "API_URL=… npm run build" }, unset = { detector: "command_repair", literal: "env -u VIRTUAL_ENV uv run pytest" };
+		const api = { API_URL: "https://example.test" }, dropped = D.parseCommand("env -u API_URL npm run build", "/repo");
+		assert.equal(D.wouldRepeat(dropped, set, api), true);
+		assert.equal(D.wouldRepeat(dropped, { detector: "env_var", literal: "npm run build needs API_URL" }, api), true);
+		assert.equal(D.wouldRepeat(D.parseCommand("VIRTUAL_ENV=/wrong uv run pytest", "/repo"), unset, {}), true);
+	});
 });
 

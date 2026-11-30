@@ -530,14 +530,17 @@ export function wouldRepeat(command, f, env) {
 		if (!s?.bare || typeof f?.literal !== "string") return false;
 		// The environment facts need the inherited environment; without it nothing is refused.
 		const known = !!env && typeof env === "object";
+		// #188: the environment the command will get, the inherited one with its inline unsets and sets applied.
+		const run = { ...env };
+		if (known) { for (const v of s.env.unset) delete run[v]; for (const v of s.env.set) run[v] = "set"; }
 		if (f.detector === "command_repair") {
-			// Still lacking the repair: a variable it sets is set neither inline nor inherited, or one it unsets is unset neither inline nor already absent.
-			const x = step(f.literal), lacks = x.env.set.some((v) => !s.env.set.includes(v) && !env[v]) || x.env.unset.some((v) => !s.env.unset.includes(v) && env[v] !== undefined);
+			// Still lacking the repair: a variable it sets is absent from that environment, or one it unsets is still present.
+			const x = step(f.literal), lacks = x.env.set.some((v) => !run[v]) || x.env.unset.some((v) => run[v] !== undefined);
 			return known && s.prog === x.prog && s.head === x.head && lacks;
 		}
 		if (f.detector === "form_repair") { const x = formOf(f.literal); return !!x && s.prog === x[0]; }
 		if (f.detector === "arg_repair") { const a = argOf(f.literal); return !!a && argShape(s, a); }
-		if (f.detector === "env_var") { const [head, v] = f.literal.split(" needs "); return known && !!v && !env[v] && s.head === head && !s.env.set.includes(v); }
+		if (f.detector === "env_var") { const [head, v] = f.literal.split(" needs "); return known && !!v && !run[v] && s.head === head; }
 		if (f.detector === "learned" && validSignature(f.signature) && f.signature.fix) {
 			const sig = f.signature, line = lower(s.line), head = lower(sig.head);
 			if (!(lower(s.head) === head || lower(s.head).startsWith(`${head} `)) || runsFix(s, sig.fix)) return false;
