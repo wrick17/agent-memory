@@ -12,7 +12,7 @@ import { mayUse, refreshSelectors, type RefreshSelector } from "../routing";
 import { BudgetTx, ROW_PAUSE, type ProfileStore, type RestoredPage } from "../profile/store";
 import { PROFILE_MIGRATIONS } from "../profile/schema";
 import { restorable } from "../compat";
-import { applyRows, dropExportId, dropExports, exportStore, exportTables, hasExports, listExports, readChunk, readManifest, type Manifest } from "../backup";
+import { applyRows, dropExportId, dropExports, dropSnapshots, exclusive, exportHeld, exportTables, hasExports, listExports, readChunk, readManifest, type Manifest } from "../backup";
 import { scrubReview, wipePorts, wipeProfile, wipeRefs, wipeTerms } from "../wipe";
 import { CORPUS_MIGRATIONS, type CorpusStore } from "../corpus/store";
 import { settleRule, type Identity, type RecoveryCopy, type SettleAction, type SettleFacts } from "../profile/store";
@@ -637,7 +637,7 @@ export class AccountStore extends DurableObject<Env> {
 	}
 	private profileAt(ref: ProfileRef) {
 		return this.env.PROFILE.get(this.env.PROFILE.idFromName(`${ref.userId}:${ref.profile}:${ref.generation}`)) as unknown as
-			Pick<ProfileStore, "readV2" | "fenceWiped" | "exportNow" | "restoreStep" | "restoredPage" | "discardRestore" | "settleScan" | "settleFacts" | "settleTransfer" | "pitrArm" | "pitrCheck" | "recoveryCopy" | "undoPreflight" | "nodeRequests" | "drillEmbed" | "drillDiscard">;
+			Pick<ProfileStore, "readV2" | "fenceWiped" | "exportNow" | "exportsSettled" | "restoreStep" | "restoredPage" | "discardRestore" | "settleScan" | "settleFacts" | "settleTransfer" | "pitrArm" | "pitrCheck" | "recoveryCopy" | "undoPreflight" | "nodeRequests" | "drillEmbed" | "drillDiscard">;
 	}
 	private corpusAt(ref: ProfileRef) {
 		return this.env.CORPUS_STORE!.get(this.env.CORPUS_STORE!.idFromName(`${ref.userId}:${ref.profile}:${ref.generation}`)) as unknown as
@@ -652,8 +652,13 @@ export class AccountStore extends DurableObject<Env> {
 		const r = JSON.parse(this.meta("last_full_export") ?? this.meta("last_export") ?? "null") as { at?: string; results?: Record<string, unknown> } | null;
 		return r?.results && "account" in r.results ? r.at ?? null : null;
 	}
+	/**
+	 * The account's export, for a caller that holds the account's export lock (the export op, the wipe). A profile recovery
+	 * begun meanwhile stops it before the copy: the account is then mid-restore.
+	 */
 	private exportAccount(userId: string, preserve?: true) {
-		return this.ctx.blockConcurrencyWhile(() => exportStore(this.ctx.storage, this.env, { store: "account", userId, metaTable: "account_meta", control: READABLE_TABLES, ...(preserve ? { preserve } : {}) }));
+		return exportHeld(this.ctx.storage, this.env, { store: "account", userId, metaTable: "account_meta", control: READABLE_TABLES, ...(preserve ? { preserve } : {}) },
+			{ copy: () => (this.meta("recovery_state") ? "the account is closed for recovery" : null) });
 	}
 
 	/**
@@ -664,12 +669,19 @@ export class AccountStore extends DurableObject<Env> {
 	private async replaceExports(wiped: string): Promise<Outcome<{ deleted: Record<string, string[]>; replaced: string[] }>> {
 		const userId = this.meta("user_id")!;
 		try {
+			const actives = this.sql.exec<{ name: string; generation: string }>("SELECT name, generation FROM profiles WHERE status = 'active' AND name <> ? ORDER BY name", wiped).toArray();
+			// Normal exports run under this lock too, so none is in flight. An exporter left by an account reset, in a live or a retired
+			// generation, ends first, and any abandoned copy goes, so R2 shows every export to replace. Busy after a bounded wait.
+			dropSnapshots(this.sql);
+			for (const g of this.sql.exec<{ profile: string; id: string }>("SELECT profile, id FROM generations WHERE profile <> ? AND state IN ('active','retired') ORDER BY profile, id", wiped).toArray()) {
+				const settled = await this.profileAt({ userId, profile: g.profile, generation: g.id }).exportsSettled();
+				if (!settled.ok) return fail(settled.error.code === "busy" ? "busy" : "unavailable", `could not settle the exports of profile-${g.profile} (generation ${g.id}): ${settled.error.message}`);
+			}
 			const deleted: Record<string, string[]> = { [`profile-${wiped}`]: await dropExports(this.env, `profile-${wiped}`, null), [`corpus-${wiped}`]: await dropExports(this.env, `corpus-${wiped}`, null),
 				[CHECKPOINT]: await dropExports(this.env, CHECKPOINT, null) };
 			const replaced: string[] = [];
 			const stores: { store: string; ref: ProfileRef | null }[] = [
-				...this.sql.exec<{ name: string; generation: string }>("SELECT name, generation FROM profiles WHERE status = 'active' AND name <> ? ORDER BY name", wiped).toArray()
-					.map((p) => ({ store: `profile-${p.name}`, ref: { userId, profile: p.name, generation: p.generation } })),
+				...actives.map((p) => ({ store: `profile-${p.name}`, ref: { userId, profile: p.name, generation: p.generation } })),
 				{ store: "account", ref: null }];
 			for (const s of stores) {
 				if (!(await hasExports(this.env, s.store))) continue;
@@ -961,92 +973,103 @@ export class AccountStore extends DurableObject<Env> {
 		if ((cmd.op === "restoreStep" || cmd.op === "openRestore" || cmd.op === "abortRestore") && cmd.id !== undefined && this.recovery()?.id !== cmd.id) {
 			return fail("busy", "the recovery changed since it was shown; read its status", { reason: "recovery_changed" });
 		}
-		const account = this.accountRecovery();
-		if (account && (cmd.op === "restoreStep" || cmd.op === "openRestore" || cmd.op === "abortRestore")) {
-			try { return await this.accountRestore(cmd.op, userId, account); } catch (e) {
-				if (e instanceof Fail) return { ok: false, error: e.failure };
-				return fail("unavailable", `account restore step failed: ${(e as Error).message}`);
-			}
+		const op = cmd.op;
+		if (this.accountRecovery() && (op === "restoreStep" || op === "openRestore" || op === "abortRestore")) {
+			// One step at a time, under the account's export lock: concurrent steps take one checkpoint, and an abort waits for an
+			// in-flight one. The recovery is read again once the lock is held.
+			return exclusive(this.ctx.storage, async () => {
+				const account = this.accountRecovery();
+				if (!account || (cmd.id !== undefined && account.id !== cmd.id)) return fail("busy", "the recovery changed since it was shown; read its status", { reason: "recovery_changed" });
+				try { return await this.accountRestore(op, userId, account); } catch (e) {
+					if (e instanceof Fail) return { ok: false, error: e.failure };
+					return fail("unavailable", `account restore step failed: ${(e as Error).message}`);
+				}
+			});
 		}
 		switch (cmd.op) {
-			case "beginAccountRestore": {
-				if (this.meta("recovery_state")) return fail("busy", "a recovery is already open");
-				if (this.drillOpen()) return fail("busy", "finish or clean up the restore drill first", { reason: "drill_open" });
-				if (this.wiping()) return fail("busy", "finish the unfinished profile wipe before a restore");
-				const m = await readManifest(this.env, "account", cmd.export, userId);
-				if (!m.ok) return m;
-				if (!restorable("account", m.value.schema_version, ACCOUNT_MIGRATIONS.length)) return fail("validation", "this export's schema version is not restorable");
-				if (this.meta("recovery_state")) return fail("busy", "a recovery is already open");
-				// Rechecked after the manifest read, in the same turn as the write below: a drill begun meanwhile keeps the account to itself.
-				if (this.drillOpen()) return fail("busy", "finish or clean up the restore drill first", { reason: "drill_open" });
-				const r: AccountRecovery = { kind: "account", id: crypto.randomUUID(), export: m.value.id, export_at: m.value.at, export_seq: m.value.seq, at: now(),
-					state: "checkpoint", next: 0, row: 0, unresolved: [], unresolved_count: 0 };
-				// A transfer unfinished now, or begun or finished after the export, is settled from both profiles by the fixed rules (phase settle).
-				// Close first (step 1): nothing below changes the account before this lands.
-				this.write(() => this.saveRecovery(r));
-				return ok(r);
-			}
-			case "export": {
-				if (this.meta("recovery_state")) return fail("busy", "account is closed for recovery");
-				if (this.wiping()) return fail("busy", "a profile wipe is unfinished; it replaces the exports itself");
-				const rows = this.sql.exec<{ name: string; generation: string }>("SELECT name, generation FROM profiles WHERE status = 'active' AND (? IS NULL OR name = ?) ORDER BY name",
-					cmd.profile ?? null, cmd.profile ?? null).toArray();
-				if (cmd.profile && !rows.length) return fail("not_found", `profile '${cmd.profile}' is not active`);
-				const results: Record<string, unknown> = {};
-				// What each store did this run, beside the unchanged results: the generation it exported (the account has none), the export
-				// id it wrote or is still writing, and for a corpus whether it was due (newest complete export older than about a week).
-				const stores: Record<string, { generation: string | null; state: "completed" | "running" | "empty" | "failed" | "skipped_recent"; export_id: string | null;
-					due?: boolean; export_generation?: string | null }> = {};
-				const mark = (store: string, generation: string | null, r: Outcome<{ id: string; state?: string }>, extra: { due?: boolean } = {}) => {
-					stores[store] = { generation, ...extra, ...(r.ok ? { state: r.value.state === "running" ? "running" : "completed", export_id: r.value.id }
-						: { state: r.error.code === "not_found" ? "empty" : "failed", export_id: null }) };
-				};
-				const trigger = cmd.trigger ? { kind: "scheduled", scheduled_time: Number.isFinite(cmd.trigger.scheduled_time) ? new Date(cmd.trigger.scheduled_time).toISOString() : null,
-					cron: typeof cmd.trigger.cron === "string" ? cmd.trigger.cron.slice(0, 64) : null } : { kind: "manual" };
-				// A store whose export throws (an object reset) is recorded as failed like any other, so last_export_failed keeps it.
-				const caught = <T>(p: Promise<Outcome<T>>): Promise<Outcome<T>> => p.catch((e: unknown) => fail("unavailable", `export failed: ${(e as Error)?.message ?? String(e)}`));
-				// The owner's manual keep-all export only; a scheduled run always retains two.
-				const preserve: { preserve_existing?: true } = cmd.preserve_existing === true && !cmd.trigger ? { preserve_existing: true } : {};
-				for (const p of rows) {
-					const ref = { userId, profile: p.name, generation: p.generation };
-					// Rechecked before each store: an export started before a wipe finishes earlier than the wipe's own replacement.
-					if (this.wiping()) return fail("busy", "a profile wipe started; it replaces the exports itself");
-					const r = await caught(this.profileAt(ref).exportNow(ref, preserve));
-					results[p.name] = r.ok ? r.value : r.error.code === "not_found" ? "empty" : { error: r.error };
-					mark(p.name, p.generation, r);
-				}
-				if (!cmd.profile) {
-					if (this.wiping()) return fail("busy", "a profile wipe started; it replaces the exports itself");
-					const a = await caught(this.exportAccount(userId, preserve.preserve_existing));
-					results.account = a.ok ? a.value : { error: a.error };
-					mark("account", null, a);
-				}
-				// The corpus weekly (section 18), also kept two: once its newest complete export is older than about a week, or when asked.
-				const week = new Date(Date.now() - 6.5 * 86_400_000).toISOString().replace(/[-:.]/g, "");
-				for (const p of this.env.CORPUS_STORE ? rows.filter((x) => x.name !== "me") : []) {
-					const newest = (await listExports(this.env, `corpus-${p.name}`)).at(-1), due = (newest ?? "") < week;
-					if (!cmd.corpus && !due) {
-						// Not due: name the recent complete export that covers it, with the generation its manifest records.
-						const m = await readManifest(this.env, `corpus-${p.name}`, newest!, userId);
-						stores[`corpus-${p.name}`] = { generation: p.generation, state: "skipped_recent", export_id: newest!, due, export_generation: m.ok ? m.value.generation ?? null : null };
-						continue;
-					}
-					if (this.wiping()) return fail("busy", "a profile wipe started; it replaces the exports itself");
-					const ref = { userId, profile: p.name, generation: p.generation };
-					// Starts or reports the corpus's background export; it lists as complete once its manifest lands.
-					const c = await caught(this.corpusAt(ref).exportNow(ref, preserve));
-					results[`corpus-${p.name}`] = c.ok ? c.value : c.error.code === "not_found" ? "empty" : { error: c.error };
-					mark(`corpus-${p.name}`, p.generation, c, { due });
-				}
-				const failed = Object.values(results).some((v) => typeof v === "object" && v !== null && "error" in v);
-				const record = JSON.stringify({ at: now(), trigger, results, stores });
-				this.write(() => {
-					this.sql.exec("INSERT OR REPLACE INTO account_meta (key, value) VALUES (?, ?)", failed ? "last_export_failed" : "last_export", record);
-					// Backup health counts only a run that exported the account and every profile without a failure.
-					if (!failed && !cmd.profile) this.sql.exec("INSERT OR REPLACE INTO account_meta (key, value) VALUES (?, ?)", "last_full_export", record);
+			case "beginAccountRestore":
+				// Under the account's export lock: no account export is copying or publishing (its retention could drop this export) as it begins.
+				return exclusive(this.ctx.storage, async (): Promise<Outcome<unknown>> => {
+					if (this.meta("recovery_state")) return fail("busy", "a recovery is already open");
+					if (this.drillOpen()) return fail("busy", "finish or clean up the restore drill first", { reason: "drill_open" });
+					if (this.wiping()) return fail("busy", "finish the unfinished profile wipe before a restore");
+					const m = await readManifest(this.env, "account", cmd.export, userId);
+					if (!m.ok) return m;
+					if (!restorable("account", m.value.schema_version, ACCOUNT_MIGRATIONS.length)) return fail("validation", "this export's schema version is not restorable");
+					if (this.meta("recovery_state")) return fail("busy", "a recovery is already open");
+					// Rechecked after the manifest read, in the same turn as the write below: a drill begun meanwhile keeps the account to itself.
+					if (this.drillOpen()) return fail("busy", "finish or clean up the restore drill first", { reason: "drill_open" });
+					const r: AccountRecovery = { kind: "account", id: crypto.randomUUID(), export: m.value.id, export_at: m.value.at, export_seq: m.value.seq, at: now(),
+						state: "checkpoint", next: 0, row: 0, unresolved: [], unresolved_count: 0 };
+					// A transfer unfinished now, or begun or finished after the export, is settled from both profiles by the fixed rules (phase settle).
+					// Close first (step 1): nothing below changes the account before this lands.
+					this.write(() => this.saveRecovery(r));
+					return ok(r);
 				});
-				return failed ? fail("unavailable", "an export failed", { results }) : ok(results);
-			}
+			case "export":
+				// Every normal export, nightly or manual, runs under the account's export lock, which a wipe and an account restore hold
+				// throughout: profile exports are dispatched and finished between them, never across one. Checked once the lock is held.
+				return exclusive(this.ctx.storage, async (): Promise<Outcome<unknown>> => {
+					if (this.meta("recovery_state")) return fail("busy", "account is closed for recovery");
+					if (this.wiping()) return fail("busy", "a profile wipe is unfinished; it replaces the exports itself");
+					const rows = this.sql.exec<{ name: string; generation: string }>("SELECT name, generation FROM profiles WHERE status = 'active' AND (? IS NULL OR name = ?) ORDER BY name",
+						cmd.profile ?? null, cmd.profile ?? null).toArray();
+					if (cmd.profile && !rows.length) return fail("not_found", `profile '${cmd.profile}' is not active`);
+					const results: Record<string, unknown> = {};
+					// What each store did this run, beside the unchanged results: the generation it exported (the account has none), the export
+					// id it wrote or is still writing, and for a corpus whether it was due (newest complete export older than about a week).
+					const stores: Record<string, { generation: string | null; state: "completed" | "running" | "empty" | "failed" | "skipped_recent"; export_id: string | null;
+						due?: boolean; export_generation?: string | null }> = {};
+					const mark = (store: string, generation: string | null, r: Outcome<{ id: string; state?: string }>, extra: { due?: boolean } = {}) => {
+						stores[store] = { generation, ...extra, ...(r.ok ? { state: r.value.state === "running" ? "running" : "completed", export_id: r.value.id }
+							: { state: r.error.code === "not_found" ? "empty" : "failed", export_id: null }) };
+					};
+					const trigger = cmd.trigger ? { kind: "scheduled", scheduled_time: Number.isFinite(cmd.trigger.scheduled_time) ? new Date(cmd.trigger.scheduled_time).toISOString() : null,
+						cron: typeof cmd.trigger.cron === "string" ? cmd.trigger.cron.slice(0, 64) : null } : { kind: "manual" };
+					// A store whose export throws (an object reset) is recorded as failed like any other, so last_export_failed keeps it.
+					const caught = <T>(p: Promise<Outcome<T>>): Promise<Outcome<T>> => p.catch((e: unknown) => fail("unavailable", `export failed: ${(e as Error)?.message ?? String(e)}`));
+					// The owner's manual keep-all export only; a scheduled run always retains two.
+					const preserve: { preserve_existing?: true } = cmd.preserve_existing === true && !cmd.trigger ? { preserve_existing: true } : {};
+					for (const p of rows) {
+						const ref = { userId, profile: p.name, generation: p.generation };
+						// Rechecked before each store: an export started before a wipe finishes earlier than the wipe's own replacement.
+						if (this.wiping()) return fail("busy", "a profile wipe started; it replaces the exports itself");
+						const r = await caught(this.profileAt(ref).exportNow(ref, preserve));
+						results[p.name] = r.ok ? r.value : r.error.code === "not_found" ? "empty" : { error: r.error };
+						mark(p.name, p.generation, r);
+					}
+					if (!cmd.profile) {
+						if (this.wiping()) return fail("busy", "a profile wipe started; it replaces the exports itself");
+						const a = await caught(this.exportAccount(userId, preserve.preserve_existing));
+						results.account = a.ok ? a.value : { error: a.error };
+						mark("account", null, a);
+					}
+					// The corpus weekly (section 18), also kept two: once its newest complete export is older than about a week, or when asked.
+					const week = new Date(Date.now() - 6.5 * 86_400_000).toISOString().replace(/[-:.]/g, "");
+					for (const p of this.env.CORPUS_STORE ? rows.filter((x) => x.name !== "me") : []) {
+						const newest = (await listExports(this.env, `corpus-${p.name}`)).at(-1), due = (newest ?? "") < week;
+						if (!cmd.corpus && !due) {
+							// Not due: name the recent complete export that covers it, with the generation its manifest records.
+							const m = await readManifest(this.env, `corpus-${p.name}`, newest!, userId);
+							stores[`corpus-${p.name}`] = { generation: p.generation, state: "skipped_recent", export_id: newest!, due, export_generation: m.ok ? m.value.generation ?? null : null };
+							continue;
+						}
+						if (this.wiping()) return fail("busy", "a profile wipe started; it replaces the exports itself");
+						const ref = { userId, profile: p.name, generation: p.generation };
+						// Starts or reports the corpus's background export; it lists as complete once its manifest lands.
+						const c = await caught(this.corpusAt(ref).exportNow(ref, preserve));
+						results[`corpus-${p.name}`] = c.ok ? c.value : c.error.code === "not_found" ? "empty" : { error: c.error };
+						mark(`corpus-${p.name}`, p.generation, c, { due });
+					}
+					const failed = Object.values(results).some((v) => typeof v === "object" && v !== null && "error" in v);
+					const record = JSON.stringify({ at: now(), trigger, results, stores });
+					this.write(() => {
+						this.sql.exec("INSERT OR REPLACE INTO account_meta (key, value) VALUES (?, ?)", failed ? "last_export_failed" : "last_export", record);
+						// Backup health counts only a run that exported the account and every profile without a failure.
+						if (!failed && !cmd.profile) this.sql.exec("INSERT OR REPLACE INTO account_meta (key, value) VALUES (?, ?)", "last_full_export", record);
+					});
+					return failed ? fail("unavailable", "an export failed", { results }) : ok(results);
+				});
 			case "listExports":
 				return ok(await listExports(this.env, cmd.profile ? `${cmd.corpus ? "corpus" : "profile"}-${cmd.profile}` : "account"));
 			case "restoreStatus":
@@ -1910,7 +1933,8 @@ export class AccountStore extends DurableObject<Env> {
 		}
 		const started = Date.now(), live = () => Date.now() - started < 20_000;
 		if (r.state === "checkpoint") {
-			const cp = await this.ctx.blockConcurrencyWhile(() => exportStore(this.ctx.storage, this.env, { store: CHECKPOINT, userId, metaTable: "account_meta", control: READABLE_TABLES }));
+			// Under the account's export lock (backup), so one recovery takes one checkpoint and an abort waits for it.
+			const cp = await exportHeld(this.ctx.storage, this.env, { store: CHECKPOINT, userId, metaTable: "account_meta", control: READABLE_TABLES });
 			if (!cp.ok) return cp;
 			this.advance(r, () => Object.assign(r, { state: "applying", checkpoint: cp.value.id, phase: "clear", next: 0, row: 0 }));
 		}
@@ -2148,18 +2172,21 @@ export class AccountStore extends DurableObject<Env> {
 					return fail("unavailable", `the drill step did not finish: ${(e as Error).message}; step again`);
 				}
 			}
-			case "wipeProfile": {
-				const userId = this.meta("user_id");
-				if (!userId) return fail("unavailable", "the account is not set up");
-				if (this.meta("recovery_state")) return fail("busy", "account is closed for recovery");
-				// A drill's scratch copy of a profile would outlive the wipe: the wipe waits for its cleanup.
-				if (this.drillOpen()) return fail("busy", "finish or clean up the restore drill first", { reason: "drill_open" });
-				// The caller's generation, when sent, binds the wipe to the profile it showed; checked before any await or change.
-				if (cmd.generation !== undefined && this.sql.exec<{ generation: string }>("SELECT generation FROM profiles WHERE name = ?", cmd.profile).toArray()[0]?.generation !== cmd.generation) {
-					return fail("busy", "the profile changed since it was shown; read its status", { reason: "generation_changed" });
-				}
-				return wipeProfile(this.env, { ...wipePorts(this.env, this.ctx.storage), backups: (p) => this.replaceExports(p) }, { userId, kind: "owner", scopes: ["read", "write"], profiles: "*" }, cmd.profile, cmd.typed);
-			}
+			case "wipeProfile":
+				// The whole wipe, its export replacement through the final done write included, under the account's export lock: a
+				// concurrent retry waits, then reads the wipe's state afresh, so two replacements never delete each other's exports.
+				return exclusive(this.ctx.storage, async (): Promise<Outcome<unknown>> => {
+					const userId = this.meta("user_id");
+					if (!userId) return fail("unavailable", "the account is not set up");
+					if (this.meta("recovery_state")) return fail("busy", "account is closed for recovery");
+					// A drill's scratch copy of a profile would outlive the wipe: the wipe waits for its cleanup.
+					if (this.drillOpen()) return fail("busy", "finish or clean up the restore drill first", { reason: "drill_open" });
+					// The caller's generation, when sent, binds the wipe to the profile it showed; checked once the lock is held, before any change.
+					if (cmd.generation !== undefined && this.sql.exec<{ generation: string }>("SELECT generation FROM profiles WHERE name = ?", cmd.profile).toArray()[0]?.generation !== cmd.generation) {
+						return fail("busy", "the profile changed since it was shown; read its status", { reason: "generation_changed" });
+					}
+					return wipeProfile(this.env, { ...wipePorts(this.env, this.ctx.storage), backups: (p) => this.replaceExports(p) }, { userId, kind: "owner", scopes: ["read", "write"], profiles: "*" }, cmd.profile, cmd.typed);
+				});
 			case "recordEvalRun": {
 				const run = { ...cmd.run, id: crypto.randomUUID(), device_id: cmd.deviceId };
 				this.write(() => insertEvalRun(this.sql, run));

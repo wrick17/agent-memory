@@ -5,6 +5,9 @@ import { resumeTransfer } from "../src/transfer";
 // The profile wipe (section 9) on real Workers SQLite, local R2 and the Vectorize fake: synthetic fixtures only. Transfers
 // copy records out of `test` first; the wipe then closes it, purges its copies elsewhere and clears it.
 import { runInDurableObject } from "cloudflare:test";
+import type { ProfileStore } from "../src/profile/store";
+import type { AccountStore } from "../src/account/store";
+import { listExports, readChunk, readManifest } from "../src/backup";
 import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { accountTransfer } from "../src/account/transfers";
@@ -57,7 +60,7 @@ async function rig() {
 	};
 	const move = async (id: string, from: string, to: string, companyFree = false) =>
 		unwrap(await driveTransfer(transfers, { id: crypto.randomUUID(), nodeId: id, from, to, companyFree }, caller));
-	return { caller, ref, profile, onAccount, save, move, wipes, ctx };
+	return { caller, ref, profile, onAccount, save, move, wipes, ctx, account };
 }
 
 describe("profile wipe", () => {
@@ -196,6 +199,118 @@ describe("profile wipe", () => {
 		unwrap(await r.onAccount((s) => accountTransfer(s, { op: "begin", id: "open", nodeId: rec.id, from: "test", to: "personal", caller: r.caller })));
 		expect(await wipeProfile(env, r.wipes, r.caller, "test", "test")).toMatchObject({ ok: false, error: { code: "moving" } });
 		await r.onAccount((s) => expect(s.sql.exec("SELECT status FROM profiles WHERE name = 'test'").one().status).toBe("active"));
+	});
+
+	it("an export of the wiped profile still uploading when the wipe closes it deletes its chunks before any manifest, and close and clear wait for it (#192)", async () => {
+		const r = await rig(), who = r.ref("test");
+		await r.save("doomed", "test", "user", "WIPED_DURING_EXPORT_192");
+		const stub = env.PROFILE.get(env.PROFILE.idFromName(`${who.userId}:${who.profile}:${who.generation}`));
+		let id = "", closing: Promise<unknown> = Promise.resolve(), clearing: Promise<unknown> = Promise.resolve(), closed = false, cleared = false, ackedEarly = true;
+		const out = await runInDurableObject(stub, async (instance, state) => {
+			const self = instance as unknown as { env: Env }, original = self.env, real = original.BACKUPS;
+			for (const [k, v] of [["user_id", who.userId], ["profile", who.profile], ["generation", who.generation]]) state.storage.sql.exec("INSERT OR IGNORE INTO profile_meta (key, value) VALUES (?, ?)", k, v);
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array) => {
+					if (!id) {
+						id = k.split("/")[2]!;
+						// The wipe's close and clear arrive as their own requests while the first chunk uploads.
+						const again = original.PROFILE.get(original.PROFILE.idFromName(`${who.userId}:${who.profile}:${who.generation}`)) as unknown as Pick<ProfileStore, "purgeOrigin" | "restoredPage">;
+						closing = again.purgeOrigin(who, { op: "close" }).then((x) => { closed = true; return x; });
+						clearing = again.purgeOrigin(who, { op: "clear" }).then((x) => { cleared = true; return x; });
+						// Read-only round trips, no sleeps: the close lands, and an unguarded close or clear would have answered by now.
+						const marked = () => state.storage.sql.exec("SELECT 1 FROM profile_meta WHERE key = 'closed'").toArray().length > 0;
+						for (let i = 0; i < 20 && !(marked() && (closed || cleared)); i++) await again.restoredPage(who, { node: "", request: "" });
+						ackedEarly = !marked() || closed || cleared;
+					}
+					return real.put(k, v);
+				} } } as unknown as Env;
+			try { return await (instance as unknown as ProfileStore).exportNow(who); } finally { self.env = original; }
+		});
+		expect(ackedEarly).toBe(false);
+		expect(out).toMatchObject({ ok: false, error: { code: "busy", message: expect.stringContaining("closed") } });
+		expect(await closing).toMatchObject({ ok: true });
+		expect(await clearing).toMatchObject({ ok: true });
+		expect(id).not.toBe("");
+		expect((await env.BACKUPS.list({ prefix: `exports/profile-test/${id}/` })).objects).toHaveLength(0);
+		expect(await runInDurableObject(stub, (_i, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap%'").toArray())).toEqual([]);
+	});
+
+	it("a wipe sent while a nightly export uploads waits for that export to finish, then replaces it (#192)", async () => {
+		const r = await rig(), who = r.ref("personal"), owner = r.account as unknown as Pick<AccountStore, "admin">;
+		await r.save("doomed", "test", "user", "WIPE_TARGET_192");
+		await r.profile(who, (s) => { for (const [k, v] of [["user_id", who.userId], ["profile", who.profile], ["generation", who.generation]]) s.sql.exec("INSERT OR IGNORE INTO profile_meta (key, value) VALUES (?, ?)", k, v); });
+		const stub = env.PROFILE.get(env.PROFILE.idFromName(`${who.userId}:${who.profile}:${who.generation}`));
+		let held = false, release!: () => void, original: Env | undefined;
+		const gate = new Promise<void>((done) => { release = done; });
+		// The nightly's export of personal waits on its first upload; the env stays swapped across the account's own request to it.
+		await runInDurableObject(stub, (instance) => {
+			const self = instance as unknown as { env: Env }, real = self.env.BACKUPS;
+			original = self.env;
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array) => { if (!held) { held = true; await gate; } return real.put(k, v); } } } as unknown as Env;
+		});
+		try {
+			const nightly = owner.admin({ op: "export" });
+			for (let i = 0; i < 50 && !held; i++) await r.profile(who, () => null);
+			expect(held).toBe(true);
+			const wiping = owner.admin({ op: "wipeProfile", profile: "test", typed: "test" });
+			// Round trips, no sleeps: an ungated wipe would have begun by now. It waits for the export instead.
+			for (let i = 0; i < 20; i++) await r.profile(who, () => null);
+			expect(await r.onAccount((s) => s.sql.exec("SELECT status FROM profiles WHERE name = 'test'").one().status)).toBe("active");
+			release();
+			const exported = await nightly;
+			expect(exported).toMatchObject({ ok: true, value: { personal: { id: expect.any(String) } } });
+			expect(await wiping).toMatchObject({ ok: true, value: { report: expect.stringContaining('"state":"done"') } });
+			// The nightly's export went with the replacement: personal keeps only the clean one made after the purge.
+			const left = await listExports(env, "profile-personal");
+			expect(left).toHaveLength(1);
+			expect(left).not.toContain((exported as { value: { personal: { id: string } } }).value.personal.id);
+		} finally {
+			await runInDurableObject(stub, (instance) => { (instance as unknown as { env: Env }).env = original!; });
+			for (const o of (await env.BACKUPS.list({ prefix: "exports/" })).objects) await env.BACKUPS.delete(o.key);
+		}
+	});
+
+	it("the export replacement waits for a profile's first export still uploading a copy taken before the purge, then replaces it, and drops abandoned copies (#192)", async () => {
+		const r = await rig(), who = r.ref("personal"), marker = "PRE_PURGE_COPY_192";
+		const stub = env.PROFILE.get(env.PROFILE.idFromName(`${who.userId}:${who.profile}:${who.generation}`));
+		await r.profile(who, (s) => {
+			for (const [k, v] of [["user_id", who.userId], ["profile", who.profile], ["generation", who.generation]]) s.sql.exec("INSERT OR IGNORE INTO profile_meta (key, value) VALUES (?, ?)", k, v);
+			s.sql.exec("INSERT INTO profile_meta (key, value) VALUES ('copy-192', ?)", marker);
+		});
+		// A copy a reset left in another profile: it holds pre-wipe rows and must not outlive the replacement.
+		await r.profile(r.ref("work"), (s) => { s.sql.exec("CREATE TABLE export_snap_77 (body TEXT)"); s.sql.exec("INSERT INTO export_snap_77 VALUES (?)", marker); });
+		expect(await env.BACKUPS.list({ prefix: "exports/profile-personal/", limit: 1 })).toMatchObject({ objects: [] });
+		let held = false, release!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		// The first export this store ever had copies the copy before the purge, then waits on its first upload.
+		const exporting = runInDurableObject(stub, async (instance) => {
+			const self = instance as unknown as { env: Env }, original = self.env, real = original.BACKUPS;
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array) => { if (!held) { held = true; await gate; } return real.put(k, v); } } } as unknown as Env;
+			try { return await (instance as unknown as ProfileStore).exportNow(who); } finally { self.env = original; }
+		});
+		for (let i = 0; i < 50 && !held; i++) await r.profile(who, () => null);
+		expect(held).toBe(true);
+		await r.profile(who, (s) => s.sql.exec("DELETE FROM profile_meta WHERE key = 'copy-192'")); // the purge
+		let replacedEarly = false;
+		const replacing = runInDurableObject(r.account, (instance) => (instance as unknown as { replaceExports(p: string): Promise<Outcome<{ replaced: string[] }>> }).replaceExports("test"));
+		void replacing.then(() => { replacedEarly = true; });
+		// Round trips, no sleeps: room for a replacement that skips the store, which must still be waiting.
+		for (let i = 0; i < 20 && !replacedEarly; i++) await r.profile(who, () => null);
+		expect(replacedEarly).toBe(false);
+		release();
+		const [out, replaced] = await Promise.all([exporting, replacing]);
+		expect(out).toMatchObject({ ok: true });
+		expect(replaced).toMatchObject({ ok: true, value: { replaced: expect.arrayContaining(["profile-personal"]) } });
+		const left = await listExports(env, "profile-personal");
+		expect(left).toHaveLength(1);
+		expect(left).not.toContain((out as { value: { id: string } }).value.id);
+		const m = unwrap(await readManifest(env, "profile-personal", left[0]!, who.userId));
+		for (let i = 0; i < m.chunks.length; i++) expect(JSON.stringify(await readChunk(env, m, i))).not.toContain(marker);
+		expect(await r.profile(r.ref("work"), (s) => s.sql.exec("SELECT name FROM sqlite_master WHERE name LIKE 'export_snap%'").toArray())).toEqual([]);
+		// The other wipe tests here need an R2 without exports.
+		for (const o of (await env.BACKUPS.list({ prefix: "exports/" })).objects) await env.BACKUPS.delete(o.key);
 	});
 });
 

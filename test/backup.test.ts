@@ -4,7 +4,7 @@ import { createExecutionContext, createScheduledController, runDurableObjectAlar
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AccountRecovery, Recovery } from "../src/account/store";
-import { dropExportId, listExports, readChunk, readManifest, type Manifest } from "../src/backup";
+import { dropExportId, exclusive, listExports, readChunk, readManifest, type Manifest } from "../src/backup";
 import { driveTransfer, transferPorts } from "../src/transfer";
 import { settleRule, type SettleFacts } from "../src/profile/settle";
 import { canonicalJson, requestHash, sha256 } from "../src/domain/ids";
@@ -96,44 +96,61 @@ describe("export and restore", () => {
 		expect(await profileStub(env, old).read(old, { kind: "get", id: rule.memory_id } as never)).toMatchObject({ ok: false, error: { code: "profile_wiped" } });
 	});
 
-	it("a profile export whose serial R2 puts would outlast the 30 s pause still completes inside it, with at most six puts in flight", async () => {
+	it("a profile export copies the store at one seq and uploads from the copy with at most six puts in flight, while a write during the upload lands outside it (#192)", async () => {
 		await call(await contextFor(), "save_memory", { name: "Latency probe", type: "reference", description: "l", content: "latency body", profile: "personal" });
 		const g = await personal(), stub = env.PROFILE.get(env.PROFILE.idFromName(`${OWNER}:personal:${g}`)), filler = "x".repeat(6_000);
-		// About 37 chunks of 512 KiB: at 1 s per put, one put at a time takes about 37 s, which resets the object.
+		// About 37 chunks of 512 KiB, plus a copy an interrupted export left behind.
 		await runInDurableObject(stub, (_i, s) => {
 			for (let i = 0; i < 2_800; i++) s.storage.sql.exec("INSERT INTO revisions (node_id, revision, op, snapshot, actor, at, seq) VALUES (?, 1, 'saved', ?, 'agent', '2026-11-04T00:00:00Z', 1)",
 				`lat-${String(i).padStart(6, "0")}`, JSON.stringify({ body: filler }));
+			s.storage.sql.exec("CREATE TABLE export_snap_99 (body TEXT)");
+			s.storage.sql.exec("INSERT INTO export_snap_99 (body) VALUES ('STRAY_SNAPSHOT_192')");
 		});
 		// The tests below share this object: without this, every later export in the file carries these 17 MB (#180).
 		onTestFinished(() => runInDurableObject(stub, (_i, s) => { s.storage.sql.exec("DELETE FROM revisions WHERE node_id LIKE 'lat-%'"); }));
-		// R2 latency on a virtual clock, not real sleeps, so a busy machine cannot stretch it (#180). Each put takes LATENCY and puts
-		// complete in start order, as equal real latencies would; the clock moves only when a put completes.
-		const LATENCY = 1_000;
-		let inFlight = 0, peak = 0, clock = 0, last: Promise<unknown> = Promise.resolve();
-		const r = await runInDurableObject(stub, async (instance) => {
-			const real = env.BACKUPS, self = instance as unknown as { env: Env }, original = self.env;
-			self.env = { ...env, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
-				put: (k: string, v: Uint8Array) => {
+		const tables = () => runInDurableObject(stub, (_i, s) => s.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap%'").toArray().map((t) => t.name));
+		const writeSeq = () => runInDurableObject(stub, (_i, s) => Number(s.storage.sql.exec<{ value: string }>("SELECT value FROM profile_meta WHERE key = 'write_seq'").one().value));
+		let inFlight = 0, peak = 0, during: unknown, copies: string[] = [];
+		const r = await runInDurableObject(stub, async (instance, state) => {
+			const self = instance as unknown as { env: Env }, original = self.env, real = original.BACKUPS, who = { userId: OWNER, profile: "personal", generation: g };
+			self.env = { ...original, BACKUPS: { list: (o: R2ListOptions) => real.list(o), head: (k: string) => real.head(k), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k),
+				put: async (k: string, v: Uint8Array) => {
 					peak = Math.max(peak, ++inFlight);
-					const end = clock + LATENCY, stored = real.put(k, v), before = last;
-					return last = (async () => {
-						try { await before.catch(() => {}); return await stored; } finally { clock = Math.max(clock, end); inFlight--; }
-					})();
+					try {
+						if (k.endsWith("/00000.enc")) {
+							copies = state.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap%'").toArray().map((t) => t.name);
+							// A save sent to this object as its own request: under a whole-export pause it would wait for the export, and the export for this put.
+							const again = original.PROFILE.get(original.PROFILE.idFromName(`${OWNER}:personal:${g}`)) as unknown as ProfileStore;
+							during = await again.write(who, { op: "save", args: { name: "During upload", type: "reference", description: "u", content: "DURING_UPLOAD_192", request_id: crypto.randomUUID() } },
+								{ actor: "owner", platform: "test", routedBy: "explicit", payloadHash: sha256("during"), userId: OWNER });
+						}
+						return await real.put(k, v);
+					} finally { inFlight--; }
 				} } } as unknown as Env;
-			try { return await (instance as unknown as ProfileStore).exportNow({ userId: OWNER, profile: "personal", generation: g }); } finally { self.env = original; } // later tests share this instance
+			try { return await (instance as unknown as ProfileStore).exportNow(who); } finally { self.env = original; } // later tests share this instance
 		});
-		expect(r).toMatchObject({ ok: true, value: { rows: expect.any(Number) } });
+		expect(r.ok ? r : r.error.message).toMatchObject({ ok: true, value: { rows: expect.any(Number) } });
 		if (!r.ok) return;
+		expect(during).toMatchObject({ ok: true, value: { memory_id: expect.any(String) } });
 		expect(r.value.chunks).toBeGreaterThan(36);
-		expect(r.value.chunks * LATENCY).toBeGreaterThan(30_000); // one put at a time would outlast the pause
-		expect(clock).toBeLessThan(30_000);
 		expect(peak).toBeGreaterThan(1);
 		expect(peak).toBeLessThanOrEqual(6);
+		// The stray copy went with the new copy taken; this export's copy went when it ended.
+		expect(copies).not.toContain("export_snap_99");
+		expect(copies.length).toBeGreaterThan(0);
+		expect(await tables()).toEqual([]);
 		const m = await readManifest(env, "profile-personal", r.value.id, OWNER);
 		if (!m.ok) throw new Error(m.error.message);
-		// The manifest lists every chunk in order, each readable and matching its hash.
+		expect(m.value.seq).toBe(r.value.seq);
+		expect(await writeSeq()).toBeGreaterThan(m.value.seq);
+		expect(Object.keys(m.value.counts).filter((t) => t.startsWith("export_"))).toEqual([]);
+		// The manifest lists every chunk in order, each readable and matching its hash, and none holds the later write.
 		expect(m.value.chunks.map((c) => c.key)).toEqual(m.value.chunks.map((_c, i) => `exports/profile-personal/${r.value.id}/${String(i).padStart(5, "0")}.enc`));
-		expect((await Promise.all(m.value.chunks.map((_c, i) => readChunk(env, m.value, i)))).reduce((n, c) => n + c.rows.length, 0)).toBe(r.value.rows);
+		const chunks = await Promise.all(m.value.chunks.map((_c, i) => readChunk(env, m.value, i)));
+		expect(chunks.reduce((n, c) => n + c.rows.length, 0)).toBe(r.value.rows);
+		expect(chunks.some((c) => JSON.stringify(c).includes("latency body"))).toBe(true);
+		expect(chunks.some((c) => JSON.stringify(c).includes("DURING_UPLOAD_192") || JSON.stringify(c).includes("STRAY_SNAPSHOT_192"))).toBe(false);
+		expect(await runInDurableObject(stub, (_i, s) => s.storage.sql.exec("SELECT 1 FROM texts WHERE body LIKE '%DURING_UPLOAD_192%'").toArray().length)).toBe(1);
 	});
 
 	it("a failed chunk put ends the export only after every started put settles, so a cleanup right after leaves no late object", async () => {
@@ -333,8 +350,12 @@ describe("export and restore", () => {
 		expect(await admin({ op: "export" })).toMatchObject({ ok: false, error: { code: "busy" } });
 		expect(await admin({ op: "beginRestore", profile: "personal", export: "latest" })).toMatchObject({ ok: false, error: { code: "busy" } });
 
-		// The owner's retry resumes at the backup step and finishes.
-		const wiped = await value<{ report: string }>(admin({ op: "wipeProfile", profile: "work", typed: "work" }));
+		// The owner's retry resumes at the backup step and finishes. Two retries sent together run one after the other (#192): the
+		// second reads the finished wipe and replays it, so neither deletes chunks of the other's replacement export.
+		const retries = await Promise.all([admin({ op: "wipeProfile", profile: "work", typed: "work" }), admin({ op: "wipeProfile", profile: "work", typed: "work" })]);
+		const wiped = await value<{ report: string; wiped_at: string }>(Promise.resolve(retries[0]));
+		expect(retries[1]).toMatchObject({ ok: true, value: { wiped_at: wiped.wiped_at, report: wiped.report } });
+		for (const store of ["profile-personal", "account"]) expect([store, (await listExports(env, store)).length]).toEqual([store, 1]);
 		const report = JSON.parse(wiped.report) as { state: string; backups: { deleted: Record<string, string[]>; replaced: string[] } };
 		expect(report.state).toBe("done");
 		expect(report.backups.deleted["profile-work"]).toContain(first.work!.id);
@@ -432,6 +453,47 @@ describe("export and restore", () => {
 		expect(await deviceOk(fresh.token)).toBe(false);
 		expect(await deviceOk((await deviceToken("acct-new", ["read"], ["personal"])).token)).toBe(true);
 		expect((await env.BACKUPS.list({ prefix: "exports/account-checkpoint/" })).objects).toHaveLength(0);
+	});
+
+	it("a normal export queued behind a wipe that then stops unfinished is refused once it gets the account's export lock (#192)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Queued probe", type: "reference", description: "q", content: "queued body", profile: "personal" });
+		const acct = env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER));
+		let release!: () => void;
+		const gate = new Promise<void>((done) => { release = done; });
+		// A wipe holding the lock, as admin's wipeProfile does.
+		await runInDurableObject(acct, (instance) => { void exclusive((instance as unknown as { ctx: DurableObjectState }).ctx.storage, () => gate); });
+		const before = await listExports(env, "profile-personal");
+		const queued = admin({ op: "export" });
+		// Round trips, no sleeps: an ungated export would have exported personal by now. It waits behind the wipe instead.
+		for (let i = 0; i < 20; i++) await admin({ op: "listExports" });
+		expect(await listExports(env, "profile-personal")).toEqual(before);
+		// The wipe stops short of done, as a failed replacement leaves it.
+		await accountSql((sql) => sql.exec("INSERT INTO wipes (profile, generations, wiped_at, node_count, marker_key, report, seq) VALUES ('ghost', '[]', '2026-11-30T00:00:00Z', 0, 'tombstones/ghost', ?, 1)", JSON.stringify({ state: "backups" })));
+		onTestFinished(() => accountSql((sql) => { sql.exec("DELETE FROM wipes WHERE profile = 'ghost'"); }));
+		release();
+		expect(await queued).toMatchObject({ ok: false, error: { code: "busy", message: expect.stringContaining("wipe") } });
+	});
+
+	it("concurrent account restore steps take one checkpoint, and an abort sent with them waits for it, rolls back and leaves no checkpoint (#192)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Checkpoint probe", type: "reference", description: "c", content: "checkpoint body", profile: "personal" });
+		const exported = await value<Record<string, { id: string }>>(admin({ op: "export" }));
+		const begun = await value<AccountRecovery>(admin({ op: "beginAccountRestore", export: exported.account!.id }));
+		expect(begun.state).toBe("checkpoint");
+		// Sent together: every call reads `checkpoint` before the first checkpoint upload ends.
+		const calls = await Promise.all([admin({ op: "restoreStep" }), admin({ op: "restoreStep" }), admin({ op: "restoreStep" }), admin({ op: "abortRestore" })]);
+		expect(calls[0]).toMatchObject({ ok: true });
+		expect(calls.slice(1).every((c) => c.ok || (c.error as { code: string }).code === "busy")).toBe(true);
+		for (let i = 0; i < 40; i++) {
+			const open = (await value<{ recovery: AccountRecovery | null }>(admin({ op: "restoreStatus" }))).recovery;
+			if (!open) break;
+			expect(open.state).toBe("rolling_back");
+			await value(admin({ op: "restoreStep" }));
+		}
+		expect((await value<{ recovery: AccountRecovery | null }>(admin({ op: "restoreStatus" }))).recovery).toBeNull();
+		expect(await accountSql((sql) => JSON.parse(sql.exec<{ value: string }>("SELECT value FROM account_meta WHERE key = ?", `restore:${begun.id}`).one().value).state)).toBe("aborted");
+		// One checkpoint was taken, used by the rollback, and dropped at the end: none is left for the account's data to linger in.
+		expect((await env.BACKUPS.list({ prefix: "exports/account-checkpoint/" })).objects).toHaveLength(0);
+		expect(await admin({ op: "listProfiles" })).toMatchObject({ ok: true });
 	});
 });
 

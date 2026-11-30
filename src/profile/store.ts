@@ -38,7 +38,7 @@ import { assertOpen, purgeOrigin, type WipeOut, type WipeStep } from "./wipe";
 import { commitKey, naturalRequest, putMarker, uploadKey, uploadTerms } from "./work-upload";
 import { ackPart, assertRefreshOpen, installMirror, markRegistered, partCheck, progress, receiptSeq, sealPlan, terminal, type Binding, type PartMeta, type PartReply, type Parts, type Payload, type Terminal, type TerminalReply } from "./daily-proof";
 import { driveTransfer, resumeTransfer, transferPorts } from "../transfer";
-import { applyRows, exportStore, exportTables, readChunk, readManifest } from "../backup";
+import { applyRows, drainExports, exportStore, exportTables, readChunk, readManifest } from "../backup";
 import { recoveryCopy, settleFacts, settleStep, undoPreflight, type RecoveryCopy, type SettleFacts, type TransferScanRow } from "./settle";
 
 // The profile module's public surface: callers outside src/profile import only from here.
@@ -181,14 +181,25 @@ export class ProfileStore extends DurableObject<Env> {
 		return !!me && me.userId === who.userId && me.profile === who.profile && me.generation === who.generation;
 	}
 
-	/** Internal RPC from AccountStore: this generation's encrypted export (section 18), under the bounded write pause. `preserve_existing`: skip retention for this export only. */
+	/** Internal RPC from AccountStore: this generation's encrypted export (section 18), from a synchronous snapshot copy (backup.ts exportStore). `preserve_existing`: skip retention for this export only. */
 	async exportNow(who: Who, opts: { preserve_existing?: boolean } = {}): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
 		if (!this.same(who)) return fail("not_found", "this generation holds nothing to export");
-		const sql = this.ctx.storage.sql;
-		if (sql.exec("SELECT 1 FROM profile_meta WHERE key = 'closed'").toArray().length) return fail("profile_wiped", "this profile generation is closed");
-		if (sql.exec("SELECT 1 FROM profile_meta WHERE key = 'restore_id'").toArray().length && !sql.exec("SELECT 1 FROM profile_meta WHERE key = 'restore_done'").toArray().length) return fail("busy", "this generation is being restored");
-		return this.ctx.blockConcurrencyWhile(() => exportStore(this.ctx.storage, this.env,
-			{ store: `profile-${who.profile}`, userId: who.userId, metaTable: "profile_meta", control: PROFILE_CONTROL, first: ["nodes"], profile: who.profile, generation: who.generation, ...(opts.preserve_existing === true ? { preserve: true } : {}) }));
+		const sql = this.ctx.storage.sql, has = (k: string) => sql.exec("SELECT 1 FROM profile_meta WHERE key = ?", k).toArray().length > 0;
+		if (has("closed")) return fail("profile_wiped", "this profile generation is closed");
+		if (has("restore_id") && !has("restore_done")) return fail("busy", "this generation is being restored");
+		// Rechecked before the copy and around the manifest: a wipe may close this generation while an export waits or uploads.
+		const stop = () => (!this.same(who) ? "this generation was cleared" : has("closed") ? "this profile generation is closed" : has("restore_id") && !has("restore_done") ? "this generation is being restored" : null);
+		return exportStore(this.ctx.storage, this.env,
+			{ store: `profile-${who.profile}`, userId: who.userId, metaTable: "profile_meta", control: PROFILE_CONTROL, first: ["nodes"], profile: who.profile, generation: who.generation, ...(opts.preserve_existing === true ? { preserve: true } : {}) },
+			{ copy: stop, publish: stop });
+	}
+
+	/**
+	 * Internal RPC from the wipe's export replacement: once every export of this object queued before it has ended (published
+	 * or deleted its objects), any snapshot copy a reset left behind is gone, and R2 then shows what it holds. Busy after a bounded wait.
+	 */
+	async exportsSettled(): Promise<Outcome<null>> {
+		return drainExports(this.ctx.storage, this.env, "profile_meta");
 	}
 
 	/**
