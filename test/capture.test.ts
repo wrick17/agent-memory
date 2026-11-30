@@ -475,6 +475,24 @@ describe("capture project tagging", () => {
 		});
 	});
 
+	it("tells a read token where each named session is held and its stored project link; an ingest-only token gets none of it (#137)", async () => {
+		const { token } = await deviceToken("capture-tag-read", ["ingest"], ["test"], "test");
+		await post(token, "/v1/ingest", { session: { client: "codex", id: "thr_read1" }, project: "github:acme/reader", digests: [heuristic("thr_read1", 0)] });
+		await post(token, "/v1/ingest", { session: { client: "codex", id: "thr_read2" }, project: "github:o/dashboard-smoke", digests: [heuristic("thr_read2", 0)] });
+		const ids = ["codex:thr_read1:0a1b2c3d:0-100", "codex:thr_read2:0a1b2c3d:0-100", "codex:thr_read9:0a1b2c3d:0-1", "not-a-range"];
+		// Range recovery stays on /v1/capture with the job token, and carries no session or project metadata.
+		expect(Object.keys((await post(token, "/v1/capture", { range_ids: ids })).data).sort()).toEqual(["profile", "ranges", "routed_by"]);
+		expect((await post(token, "/v1/capture/sessions", { range_ids: ids })).status).toBe(403);
+		const { token: reader } = await deviceToken("capture-tag-reader", ["read"], ["test"], "test");
+		const read = await post(reader, "/v1/capture/sessions", { range_ids: ids });
+		expect(read.status).toBe(200);
+		expect(read.data).toEqual({ complete: false, profiles: { test: { "codex:thr_read1": { held: true, project_key: "github:acme/reader" }, "codex:thr_read2": { held: true, project_key: null },
+			"codex:thr_read9": { held: false, project_key: null } } } });
+		expect((await post(reader, "/v1/capture/sessions", { range_ids: ids, profile: "work" })).status).toBe(403);
+		expect((await post(reader, "/v1/capture/sessions", { range_ids: ["x".repeat(257)] })).status).toBe(400);
+		expect((await post(reader, "/v1/capture/sessions", { range_ids: Array.from({ length: 65 }, (_, i) => `codex:s${i}:0a1b2c3d:0-1`) })).status).toBe(400);
+	});
+
 	it("links only an active project node, preferring the exact-case key, never an older retired fixture", async () => {
 		const c = await contextFor();
 		await call(c, "record_knowledge", { profile: "test", nodes: [{ kind: "project", key: "github:Eureka/App", name: "Synthetic fixture" }] });
