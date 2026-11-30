@@ -643,8 +643,10 @@ export async function prepareRefused(server, { reader, session, profile, maxSess
 	const report = [], at = new Date(now).toISOString(), pendingDir = path.join(home(), "pending");
 	const entries = refusedStates(session);
 	for (const entry of entries) {
-		if (!entry.prepared.length || inQueue(entry.client, entry.session)) continue;
+		if (!entry.prepared.length) continue;
 		const pin = entry.st.ranges[entry.prepared[0]].profile;
+		// Already queued (say after a consolidation outage): the drain attempts it, so it is reported and its final outcome counts.
+		if (inQueue(entry.client, entry.session)) { report.push({ client: entry.client, session: entry.session, result: "queued", ids: entry.prepared, profile: pin ?? null }); continue; }
 		const ok = queueTrigger({ ...entry.st.source, client: entry.client, event: "retry_refused", ...(PROFILE.test(pin ?? "") ? { profile: pin } : {}) }, { now });
 		report.push({ client: entry.client, session: entry.session, result: ok ? "requeued" : "requeue_failed", ids: entry.prepared, profile: pin ?? null });
 	}
@@ -794,7 +796,7 @@ export async function retryMain(argv, prog = "agent-memory run", { server, runne
 		// The final outcome of each range this run attempted, from the saved state after the drain.
 		const st = x.ids ? readJson(statePath(x.client, x.session), null) : null;
 		const left = x.ids ? x.ids.filter((id) => st?.ranges?.[id]?.status !== "consolidated").length : 0;
-		if (x.result && (x.result !== "retried" && x.result !== "requeued" || left || x.refused_again || x.bytes_changed)) failed++;
+		if (x.result && (!["retried", "requeued", "queued"].includes(x.result) || left || x.refused_again || x.bytes_changed)) failed++;
 		out(`${x.client} ${x.session}: ${x.skip ? `skipped (${x.skip})` : x.result}`
 			+ (x.profile ? ` -> ${x.profile}${x.evidence ? ` by ${x.evidence}` : ""}${x.routed_by ? ` (${x.routed_by})` : ""}` : "")
 			+ (x.result === "retried" ? `, ${x.rebuilt} rebuilt, ${x.adopted} adopted` : "")

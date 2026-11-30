@@ -514,6 +514,21 @@ describe("capture protocol", () => {
 		assert.ok(server.store("work").manifests.has(refusedId) && !server.store("personal").manifests.size);
 	});
 
+	it("counts a prepared retry whose trigger is still queued, so a failed consolidation exits non-zero", async () => {
+		const server = fakeServer(), { prepareRefused, retryMain } = await import("./backfill.mjs");
+		const f = transcript("queued-retry", [claudeLine("user", "We decided the queued retry must count."), claudeLine("assistant", "Ok.")]);
+		server.deny.add("work");
+		await am.processSession(trigger("claude-code", "queued-retry", f), { server, runner: keepAllRunner() });
+		server.deny.clear();
+		assert.deepEqual((await prepareRefused(server, { reader: server })).map((x) => x.result), ["retried"]);
+		// Consolidation's state lookup is down: the range stays pending and its trigger stays queued, run after run.
+		server.state = async () => { throw new Error("network down"); };
+		const tools = { server, reader: server, runner: keepAllRunner() };
+		for (let i = 0; i < 2; i++) assert.equal(await quiet(() => retryMain(["--retry-refused"], "run", tools)), 1);
+		assert.ok(fs.existsSync(path.join(am.home(), "queue", "claude-code-queued-retry.json")));
+		assert.ok(Object.values(readState("queued-retry").ranges).every((r) => r.status === "pending"));
+	});
+
 	it("requeues prepared retries that lost their trigger, saves the cursor with an adoption, and rotates past repeat refusals", async () => {
 		const server = fakeServer(), { prepareRefused, retryMain } = await import("./backfill.mjs");
 		const make = (name) => transcript(name, [claudeLine("user", `We decided ${name}.`), claudeLine("assistant", "Ok.")]);
