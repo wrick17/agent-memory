@@ -88,36 +88,48 @@ function orderOf(sql: SqlStorage, table: string): { order: string; hidden: boole
 
 const writeSeq = (sql: SqlStorage, metaTable: string) => Number(sql.exec<{ value: string }>(`SELECT value FROM ${metaTable} WHERE key = 'write_seq'`).toArray()[0]?.value ?? 0);
 
-/** Snapshot tables of a running exportStore: never exported, dropped when it ends or by the next export of the store. */
+/** Snapshot tables of a running exportStore: never exported, dropped when it ends, by the next export or by settleExports. */
 const SNAP = "export_snap_";
-const dropSnapshots = (sql: SqlStorage) => {
+/** Drops every snapshot copy of the store. Only under the store's export lock (exclusive), where no export can be using one. */
+export const dropSnapshots = (sql: SqlStorage) => {
 	for (const t of sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export\\_snap\\_%' ESCAPE '\\'").toArray()) sql.exec(`DROP TABLE "${t.name}"`);
 };
 
+/** The tail of each store object's export lock: every exportStore, and every caller that must not interleave with one. */
+const queues = new WeakMap<object, Promise<unknown>>();
 /**
- * One export of a whole store, in v1 format. After any earlier export or export step of this object settles, it copies every
- * exported table, in export order, into a snapshot table, together with `seq` and the schema version, in one synchronous
- * transaction: no write can interleave, so the export is the store's exact state at `seq`. It then reads the copy in bounded
- * pages while writes flow, puts each encrypted chunk (up to PUTS at once), the manifest last, and keeps the two newest complete
- * exports. `halted` names the store's reason to stop (closed, restoring): checked before the copy and before the manifest, where
- * a stop deletes the chunks already put. Never throws; a failure leaves no manifest, so its chunks never count as an export.
+ * Runs `fn` once every earlier exclusive call on this store object has settled, first come first served. A queued call is
+ * visible from the moment it is made, so a later drain waits for it too. `fn` must not itself wait for this lock (exportStore,
+ * settleExports): inside it, use exportHeld and dropSnapshots.
  */
-export async function exportStore(storage: DurableObjectStorage, env: Env, spec: StoreSpec, halted: () => string | null = () => null): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
-	// Serialized with every other export of this object: the check and the registration below run in one turn.
-	for (let s = stepping.get(storage); s?.size; s = stepping.get(storage)) await Promise.allSettled([...s]);
-	const run = snapshotExport(storage, env, spec, halted), set = stepping.get(storage) ?? new Set();
-	stepping.set(storage, set.add(run));
-	const done = () => { set.delete(run); };
-	run.then(done, done);
+export function exclusive<T>(storage: DurableObjectStorage, fn: () => Promise<T>): Promise<T> {
+	const run = (queues.get(storage) ?? Promise.resolve()).then(fn);
+	queues.set(storage, run.catch(() => undefined));
 	return run;
 }
-async function snapshotExport(storage: DurableObjectStorage, env: Env, spec: StoreSpec, halted: () => string | null): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
+
+/** Stop checks of a snapshot export: `copy` before the copy is taken; `publish` before the manifest and again after it lands, before retention. */
+export interface ExportStops { copy?: () => string | null; publish?: () => string | null }
+
+/**
+ * One export of a whole store, in v1 format, under the store's export lock: the copy, every upload, the manifest and retention
+ * finish before the next export or exclusive caller starts. It copies every exported table, in export order, into a snapshot
+ * table, together with `seq` and the schema version, in one synchronous transaction: no write can interleave, so the export is
+ * the store's exact state at `seq`. It then reads the copy in bounded pages while writes flow, puts each encrypted chunk (up to
+ * PUTS at once), the manifest last, and keeps the two newest complete exports. A `publish` stop deletes the export's objects,
+ * the manifest too if it landed. Never throws; a failure leaves no manifest, so its chunks never count as an export.
+ */
+export function exportStore(storage: DurableObjectStorage, env: Env, spec: StoreSpec, stops: ExportStops = {}): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
+	return exclusive(storage, () => exportHeld(storage, env, spec, stops));
+}
+/** exportStore for a caller that already holds the store's export lock. */
+export async function exportHeld(storage: DurableObjectStorage, env: Env, spec: StoreSpec, stops: ExportStops = {}): Promise<Outcome<{ id: string; seq: number; chunks: number; rows: number }>> {
 	const inFlight: Promise<unknown>[] = [], sql = storage.sql;
 	const at = new Date().toISOString(), id = `${at.replace(/[-:.]/g, "")}-${crypto.randomUUID().slice(0, 8)}`, prefix = `exports/${spec.store}/${id}/`;
 	let snap: { table: string; copy: string }[] = [], seq = 0, schema = 0;
 	try {
 		// Everything up to the copy is synchronous: the copy is the state at `seq`.
-		const why = halted();
+		const why = stops.copy?.() ?? stops.publish?.();
 		if (why) return fail("busy", why);
 		storage.transactionSync(() => {
 			dropSnapshots(sql); // an interrupted export's copy
@@ -160,12 +172,15 @@ async function snapshotExport(storage: DurableObjectStorage, env: Env, spec: Sto
 		}
 		await Promise.all(inFlight);
 		// A store closed meanwhile (a wipe) keeps no export: its chunks go before the manifest could make them one.
-		const stop = halted();
+		const stop = stops.publish?.();
 		if (stop) { await dropExportId(env, spec.store, id); return fail("busy", stop); }
 		const manifest: Manifest = { version: 1, id, store: spec.store, userId: spec.userId, ...(spec.profile ? { profile: spec.profile, generation: spec.generation! } : {}),
 			schema_version: schema, seq, at, counts, chunks };
 		const mk = `${prefix}manifest.enc`;
 		await env.BACKUPS.put(mk, await seal(key, mk, JSON.stringify(manifest)));
+		// A close that landed during the manifest put: this export goes before retention could drop an older one for it.
+		const late = stops.publish?.();
+		if (late) { await dropExportId(env, spec.store, id); return fail("busy", late); }
 		if (!spec.preserve) await retain(env, spec.store);
 		return ok({ id, seq, chunks: chunks.length, rows: Object.values(counts).reduce((a, b) => a + b, 0) });
 	} catch (e) {
@@ -264,11 +279,15 @@ export function cancelExport(storage: DurableObjectStorage, spec: Pick<StoreSpec
 	return true;
 }
 
-/** The exports (exportStore) and export steps in flight on each store object: no cleanup or clear may run under a put that can still land. */
+/** The export steps in flight on each store object: no cleanup or clear may run under a put that can still land. */
 const stepping = new WeakMap<object, Set<Promise<unknown>>>();
-/** Waits until no export step of this store object is in flight; a step that finds its job gone has then deleted or marked its objects. */
+/**
+ * Waits until no export step of this store object is in flight and every exportStore queued so far has ended (each has then
+ * deleted or published its objects), then drops any snapshot copy a reset left behind. Never call it under exclusive.
+ */
 export async function settleExports(storage: DurableObjectStorage): Promise<void> {
 	for (let s = stepping.get(storage); s?.size; s = stepping.get(storage)) await Promise.allSettled([...s]);
+	await exclusive(storage, async () => { try { dropSnapshots(storage.sql); } catch { /* a cleared store has none */ } });
 }
 
 /**

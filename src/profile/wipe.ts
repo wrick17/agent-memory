@@ -338,6 +338,8 @@ export async function purgeOrigin(storage: DurableObjectStorage, env: Env, who: 
 
 			case "close":
 				storage.transactionSync(() => sql.exec("INSERT OR REPLACE INTO profile_meta (key, value) VALUES ('closed', 'wiping')"));
+				// Acknowledged only once every running or queued export has seen the close and deleted its objects.
+				await settleExports(storage);
 				return ok({ cleared: 0 });
 			case "fence": {
 				for(let limit=25;;limit=Math.floor(limit/2))try{return ok(storage.transactionSync(() => {

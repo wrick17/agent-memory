@@ -38,7 +38,7 @@ import { assertOpen, purgeOrigin, type WipeOut, type WipeStep } from "./wipe";
 import { commitKey, naturalRequest, putMarker, uploadKey, uploadTerms } from "./work-upload";
 import { ackPart, assertRefreshOpen, installMirror, markRegistered, partCheck, progress, receiptSeq, sealPlan, terminal, type Binding, type PartMeta, type PartReply, type Parts, type Payload, type Terminal, type TerminalReply } from "./daily-proof";
 import { driveTransfer, resumeTransfer, transferPorts } from "../transfer";
-import { applyRows, exportStore, exportTables, readChunk, readManifest } from "../backup";
+import { applyRows, exportStore, exportTables, readChunk, readManifest, settleExports } from "../backup";
 import { recoveryCopy, settleFacts, settleStep, undoPreflight, type RecoveryCopy, type SettleFacts, type TransferScanRow } from "./settle";
 
 // The profile module's public surface: callers outside src/profile import only from here.
@@ -187,10 +187,20 @@ export class ProfileStore extends DurableObject<Env> {
 		const sql = this.ctx.storage.sql, has = (k: string) => sql.exec("SELECT 1 FROM profile_meta WHERE key = ?", k).toArray().length > 0;
 		if (has("closed")) return fail("profile_wiped", "this profile generation is closed");
 		if (has("restore_id") && !has("restore_done")) return fail("busy", "this generation is being restored");
-		// Rechecked before the copy and before the manifest: a wipe may close this generation while an export waits or uploads.
+		// Rechecked before the copy and around the manifest: a wipe may close this generation while an export waits or uploads.
+		const stop = () => (!this.same(who) ? "this generation was cleared" : has("closed") ? "this profile generation is closed" : has("restore_id") && !has("restore_done") ? "this generation is being restored" : null);
 		return exportStore(this.ctx.storage, this.env,
 			{ store: `profile-${who.profile}`, userId: who.userId, metaTable: "profile_meta", control: PROFILE_CONTROL, first: ["nodes"], profile: who.profile, generation: who.generation, ...(opts.preserve_existing === true ? { preserve: true } : {}) },
-			() => (!this.same(who) ? "this generation was cleared" : has("closed") ? "this profile generation is closed" : has("restore_id") && !has("restore_done") ? "this generation is being restored" : null));
+			{ copy: stop, publish: stop });
+	}
+
+	/**
+	 * Internal RPC from the wipe's export replacement: returns once every export of this object queued before it has ended
+	 * (published or deleted its objects) and any snapshot copy a reset left behind is gone, so R2 then shows what it holds.
+	 */
+	async exportsSettled(): Promise<Outcome<null>> {
+		await settleExports(this.ctx.storage);
+		return ok(null);
 	}
 
 	/**

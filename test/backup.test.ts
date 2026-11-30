@@ -350,8 +350,12 @@ describe("export and restore", () => {
 		expect(await admin({ op: "export" })).toMatchObject({ ok: false, error: { code: "busy" } });
 		expect(await admin({ op: "beginRestore", profile: "personal", export: "latest" })).toMatchObject({ ok: false, error: { code: "busy" } });
 
-		// The owner's retry resumes at the backup step and finishes.
-		const wiped = await value<{ report: string }>(admin({ op: "wipeProfile", profile: "work", typed: "work" }));
+		// The owner's retry resumes at the backup step and finishes. Two retries sent together run one after the other (#192): the
+		// second reads the finished wipe and replays it, so neither deletes chunks of the other's replacement export.
+		const retries = await Promise.all([admin({ op: "wipeProfile", profile: "work", typed: "work" }), admin({ op: "wipeProfile", profile: "work", typed: "work" })]);
+		const wiped = await value<{ report: string; wiped_at: string }>(Promise.resolve(retries[0]));
+		expect(retries[1]).toMatchObject({ ok: true, value: { wiped_at: wiped.wiped_at, report: wiped.report } });
+		for (const store of ["profile-personal", "account"]) expect([store, (await listExports(env, store)).length]).toEqual([store, 1]);
 		const report = JSON.parse(wiped.report) as { state: string; backups: { deleted: Record<string, string[]>; replaced: string[] } };
 		expect(report.state).toBe("done");
 		expect(report.backups.deleted["profile-work"]).toContain(first.work!.id);
@@ -449,6 +453,28 @@ describe("export and restore", () => {
 		expect(await deviceOk(fresh.token)).toBe(false);
 		expect(await deviceOk((await deviceToken("acct-new", ["read"], ["personal"])).token)).toBe(true);
 		expect((await env.BACKUPS.list({ prefix: "exports/account-checkpoint/" })).objects).toHaveLength(0);
+	});
+
+	it("concurrent account restore steps take one checkpoint, and an abort sent with them waits for it, rolls back and leaves no checkpoint (#192)", async () => {
+		await call(await contextFor(), "save_memory", { name: "Checkpoint probe", type: "reference", description: "c", content: "checkpoint body", profile: "personal" });
+		const exported = await value<Record<string, { id: string }>>(admin({ op: "export" }));
+		const begun = await value<AccountRecovery>(admin({ op: "beginAccountRestore", export: exported.account!.id }));
+		expect(begun.state).toBe("checkpoint");
+		// Sent together: every call reads `checkpoint` before the first checkpoint upload ends.
+		const calls = await Promise.all([admin({ op: "restoreStep" }), admin({ op: "restoreStep" }), admin({ op: "restoreStep" }), admin({ op: "abortRestore" })]);
+		expect(calls[0]).toMatchObject({ ok: true });
+		expect(calls.slice(1).every((c) => c.ok || (c.error as { code: string }).code === "busy")).toBe(true);
+		for (let i = 0; i < 40; i++) {
+			const open = (await value<{ recovery: AccountRecovery | null }>(admin({ op: "restoreStatus" }))).recovery;
+			if (!open) break;
+			expect(open.state).toBe("rolling_back");
+			await value(admin({ op: "restoreStep" }));
+		}
+		expect((await value<{ recovery: AccountRecovery | null }>(admin({ op: "restoreStatus" }))).recovery).toBeNull();
+		expect(await accountSql((sql) => JSON.parse(sql.exec<{ value: string }>("SELECT value FROM account_meta WHERE key = ?", `restore:${begun.id}`).one().value).state)).toBe("aborted");
+		// One checkpoint was taken, used by the rollback, and dropped at the end: none is left for the account's data to linger in.
+		expect((await env.BACKUPS.list({ prefix: "exports/account-checkpoint/" })).objects).toHaveLength(0);
+		expect(await admin({ op: "listProfiles" })).toMatchObject({ ok: true });
 	});
 });
 
