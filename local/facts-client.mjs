@@ -151,6 +151,34 @@ function retain(part, digest) {
 
 // ---------- the report ----------
 
+/**
+ * The PreToolUse hook's refusals in this session (pre-tool.mjs noteDenied, facts/denied/<session>.jsonl): { profile, pair, fact }, the
+ * pair being the checkout the refused command ran in. Torn or malformed lines are skipped.
+ */
+export function deniedReceipts(ref) {
+	let text = "";
+	try { text = fs.readFileSync(F("denied", `${refName(ref)}.jsonl`), "utf8"); } catch { return []; }
+	const out = [];
+	for (const line of text.split("\n")) {
+		try {
+			const r = JSON.parse(line);
+			if (routedProfile(r?.profile) && /^[0-9a-f]{16}$/.test(r.pair?.id ?? "") && typeof r.pair.key === "string" && typeof r.pair.remote === "string" && typeof r.pair.path === "string"
+				&& /^[0-9a-f]{16}$/.test(r.fact?.fact_key ?? "")) out.push(r);
+		} catch { /* a torn line */ }
+	}
+	return out;
+}
+/**
+ * The session-start items with the refused facts first (marked denied, so they count as prevented), then the other items; the report
+ * keeps the first 16, so a refusal is never the one cut.
+ */
+export const withDenied = (items, refused) => {
+	const byKey = new Map(refused.map((f) => [f.fact_key, f]));
+	const injected = new Map(items.filter((it) => it?.kind === "fact" && byKey.has(it.fact_key)).map((it) => [it.fact_key, it]));
+	return [...[...byKey.values()].map((f) => ({ ...f, ...injected.get(f.fact_key), kind: "fact", denied: true })),
+		...items.filter((it) => !(it?.kind === "fact" && byKey.has(it.fact_key)))];
+};
+
 /** A fact's family label from its detector and literal (facts-detect describe), or null for one it cannot describe. */
 const labelOf = (f) => { try { return describe(f.detector, f.literal, f.signature)?.label ?? null; } catch { return null; } };
 
@@ -165,7 +193,9 @@ export function injectedOutcomes(slice, items, observations) {
 		if (it?.kind === "memory") out.push({ kind: "memory", memory_id: it.memory_id, outcome: "unexercised" });
 		else if (it?.kind === "fact") {
 			const [o] = it.detector && it.literal ? outcomes(slice, [it]) : [];
-			out.push(o ? { ...o, fact_key: it.fact_key ?? o.fact_key } : { kind: "fact", fact_key: it.fact_key, outcome: confirmed.has(it.fact_key) ? "fired" : "unexercised" });
+			const r = o ? { ...o, fact_key: it.fact_key ?? o.fact_key } : { kind: "fact", fact_key: it.fact_key, outcome: confirmed.has(it.fact_key) ? "fired" : "unexercised" };
+			// #177: a fact whose command the PreToolUse hook refused prevented that failure, unless the failure happened anyway.
+			out.push(it.denied === true && r.outcome === "unexercised" ? { ...r, outcome: "prevented" } : r);
 		}
 	}
 	return out.slice(0, REPORT.injected);
@@ -246,7 +276,10 @@ async function routeOf(pid, pair, read) {
  */
 async function build(state, read) {
 	const d = state.digest ?? { client: state.client, session: state.ref, pairs: {}, files: {}, commands: [], dropped: {} };
-	const pairs = { ...d.pairs, ...(state.origin && state.origin_pair ? { [state.origin]: state.origin_pair } : {}) };
+	// #177: a checkout where the hook refused a command gets a report even when no command of the session ran there.
+	const receipts = deniedReceipts(state.ref);
+	const pairs = { ...Object.fromEntries(receipts.map((r) => [r.pair.id, { remote: r.pair.remote, path: r.pair.path, key: r.pair.key }])), ...d.pairs,
+		...(state.origin && state.origin_pair ? { [state.origin]: state.origin_pair } : {}) };
 	const ids = [...new Set([...(state.origin ? [state.origin] : []), ...d.commands.map((c) => c.pair), ...Object.keys(d.files ?? {})])].filter((id) => pairs[id]?.key);
 	const groups = new Map();
 	for (const id of ids) {
@@ -255,6 +288,12 @@ async function build(state, read) {
 		const g = profile ? `p:${partitionId(profile, p.key)}` : `u:${id}`;
 		if (!groups.has(g)) groups.set(g, { profile, key: p.key, ids: [] });
 		groups.get(g).ids.push(id);
+	}
+	// A refusal's report goes to the partition its receipt names (the route the hook was answered with), whatever the pair routes to now.
+	for (const r of receipts) {
+		const g = `p:${partitionId(r.profile, r.pair.key)}`;
+		if (!groups.has(g)) groups.set(g, { profile: r.profile, key: r.pair.key, ids: [] });
+		if (!groups.get(g).ids.includes(r.pair.id)) groups.get(g).ids.push(r.pair.id);
 	}
 	const files = [];
 	for (const [g, { profile, key, ids: gids }] of groups) {
@@ -265,7 +304,8 @@ async function build(state, read) {
 		if (part) ensurePartition(part, profile, key, pairs[lead]);
 		// Brief items name facts by key only: their detector and literal come from this partition's registry when it knows them.
 		const reg = part ? readJson(P(part, "registry.json"), {})?.facts ?? {} : {};
-		const injected = (part ? readJson(P(part, "seen", `${refName(state.ref)}.json`), {})?.items ?? [] : [])
+		const refused = part ? receipts.filter((r) => partitionId(r.profile, r.pair.key) === part).map((r) => ({ ...r.fact, kind: "fact" })) : [];
+		const injected = withDenied(part ? readJson(P(part, "seen", `${refName(state.ref)}.json`), {})?.items ?? [] : [], refused)
 			.map((it) => (it?.kind === "fact" && !it.detector && reg[it.fact_key] ? { ...it, ...reg[it.fact_key] } : it));
 		const slice = sliceDigest(d, gids, key), facts = part ? known(part) : [];
 		const body = reportBody(slice, key, { remote: pairs[lead].remote, path: pairs[lead].path, order: state.order, machine: machineId(home()), known: facts, injected,
@@ -477,6 +517,9 @@ export async function flushPending(server, { config, read } = {}) {
 		else if (entry?.settled_at && Date.parse(entry.settled_at) < cutoff) fs.rmSync(f, { force: true });
 	}
 	for (const part of partitions()) for (const f of listJson(P(part.id, "seen")).slice(0, -SEEN_KEPT)) fs.rmSync(P(part.id, "seen", f), { force: true });
+	// #177 refusal receipts: kept as long as settled reports, by age.
+	const deniedDir = F("denied");
+	for (const f of fs.existsSync(deniedDir) ? fs.readdirSync(deniedDir) : []) { try { if (fs.statSync(path.join(deniedDir, f)).mtimeMs < cutoff) fs.rmSync(path.join(deniedDir, f), { force: true }); } catch { /* next run */ } }
 	const logs = F("inject"), keepFrom = day(Date.now() - INJECT_LOG_DAYS * 86_400_000);
 	for (const f of fs.existsSync(logs) ? fs.readdirSync(logs) : []) if (f.slice(0, 10) < keepFrom) fs.rmSync(path.join(logs, f), { force: true });
 	return out;

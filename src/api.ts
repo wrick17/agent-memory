@@ -241,7 +241,7 @@ async function factsIngest(env: Env, account: AccountContext, raw: Record<string
 	if (!legacy && input.repo_key === undefined) return bad("repo_key is required", "unsupported_remote");
 	const key = factRoute(input.repo.remote, input.repo_key);
 	if (!key.ok) return json({ error: key.error }, 400);
-	const route = routeWrite(caller, account.rules, account.known, { ...(input.profile ? { profile: input.profile } : {}), repo: { remote: input.repo.remote, ...(input.repo.path ? { path: input.repo.path } : {}) } });
+	const route = routeWrite(caller, account.rules, account.known, { ...(input.profile ? { profile: input.profile } : {}), repo: { remote: input.repo.remote, ...(input.repo.path ? { path: input.repo.path } : {}), key: key.value } });
 	if (!route.ok) return json({ error: route.error }, route.error.code === "forbidden" ? 403 : 400);
 	if (route.value.profile === "me") return json({ error: { code: "forbidden", message: "repo facts never go to me" } }, 403);
 	const ref = account.profiles.find((p) => p.profile === route.value.profile);

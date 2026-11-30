@@ -24,12 +24,17 @@ function pathMatch(prefix: string, path: string): boolean {
 	return path === p || path.startsWith(`${p}/`);
 }
 
-/** The first enabled rule, by priority, that matches the repo: remote globs first, then path prefixes. Never `me`. */
+/**
+ * The first enabled rule, by priority, that matches the repo: remote globs on the remote as sent, then (#176) remote globs on the
+ * canonical key the Worker verified, then path prefixes. Never `me`. Any rule matching the raw remote wins, so the key only routes a
+ * checkout no remote rule names as sent: an SSH-alias checkout reaches a `github.com/<owner>/*` rule before a path rule.
+ */
 export function matchRule(rules: RoutingRule[], repo?: RepoRef): RoutingRule | undefined {
 	if (!repo) return undefined;
 	const live = rules.filter((r) => r.enabled && r.profile !== "me").sort((a, b) => a.priority - b.priority);
 	const remote = repo.remote ? normalizeRemote(repo.remote) : undefined;
-	return (remote ? live.find((r) => r.match === "remote" && globMatch(r.pattern, remote)) : undefined)
+	const byRemote = (x: string | undefined) => (x ? live.find((r) => r.match === "remote" && globMatch(r.pattern, x)) : undefined);
+	return byRemote(remote) ?? (repo.key && repo.key !== remote ? byRemote(repo.key) : undefined)
 		?? (repo.path ? live.find((r) => r.match === "path" && pathMatch(r.pattern, repo.path!)) : undefined);
 }
 

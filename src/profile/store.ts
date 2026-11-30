@@ -1,7 +1,7 @@
 // ProfileStore: one SQLite Durable Object per (user, profile, generation). The only path to a profile's storage.
 import { DurableObject } from "cloudflare:workers";
 import { Fail, fail, ok, type FactReport, type KnowledgeArgs, type Outcome, type ReadQuery, type RecallPage, type UploadArgs, type WriteCommand, type WriteContext } from "../domain/types";
-import { factEfficiency, factHealth, factPruneStep, factScrubStep, heldFacts, injectableFacts, listFacts, renderFactBlock, type FactListQuery } from "./facts";
+import { blockFacts, factEfficiency, factHealth, factPruneStep, factScrubStep, heldFacts, injectableFacts, listFacts, renderFactBlock, type FactListQuery } from "./facts";
 import { requestHash, sha256 } from "../domain/ids";
 import { migrate, nextSeq } from "../storage";
 import { EMBED_MODEL, embedStep, embeddingsOn, namespaceOf, SEMANTIC_MS, vectorId } from "./index";
@@ -46,7 +46,7 @@ export { embeddingsOn, SEMANTIC_MS } from "./index";
 export { corpusFiles, corpusFilesSql } from "./insights";
 export { APPEND_MAX, NOTE_MAX } from "./write";
 export { factRoute, REPO_KEY, SESSION_REF } from "./facts";
-export { remoteProjectKey, sessionKey } from "./capture";
+export { captureProjectKey, remoteProjectKey, sessionKey } from "./capture";
 export type { ImportStep } from "./import";
 export type { OpOutcome } from "./maintenance";
 export { EDGE_ROWS, LEVEL_NODES, newBudget, REL_CLASS, type Budget, type GraphLink, type NodeRef, type NodeSummary } from "./graph";
@@ -70,7 +70,7 @@ export type V2Read =
 	| { kind: "activity_summary"; q: ActivitySummaryQuery } | { kind: "projects" } | { kind: "project_profile"; key: string }
 	| { kind: "viewer_part"; day: string } | { kind: "changes"; after: number; limit: number }
 	// Repo facts: the owner's list (#95) and the injection read (#94), never through recall.
-	| ({ kind: "facts" } & FactListQuery) | { kind: "fact_inject"; repo_key: string; device: string } | { kind: "fact_held"; repo_key: string }
+	| ({ kind: "facts" } & FactListQuery) | { kind: "fact_inject"; repo_key: string; device: string } | { kind: "fact_held"; repo_key: string } | { kind: "fact_block"; repo_key: string; device: string }
 	| { kind: "fact_efficiency"; repo_key?: string; from: string; to: string } | { kind: "fact_health" }
 	| { kind: "goal_metrics"; now: string; weeks?: number; repo_key?: string }
 	// B1 session-start brief (src/brief.ts): one synchronous read of facts, project rules, decisions and journal, or of me.
@@ -1045,6 +1045,7 @@ export class ProfileStore extends DurableObject<Env> {
 				case "facts": return ok(listFacts(sql, q));
 				case "fact_inject": { const facts = injectableFacts(sql, { profile: who.profile, repo_key: q.repo_key, device: q.device }); return ok({ facts, block: renderFactBlock(facts) }); }
 				case "fact_held": return ok({ facts: heldFacts(sql, q.repo_key) });
+				case "fact_block": return ok({ facts: blockFacts(sql, q.repo_key, q.device) });
 				case "fact_efficiency": return ok(factEfficiency(sql, q));
 				case "fact_health": return ok(factHealth(sql));
 				case "brief": return ok(briefRead(sql, q));

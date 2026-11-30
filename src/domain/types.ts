@@ -76,7 +76,8 @@ export class Fail extends Error {
 	}
 }
 
-export interface RepoRef { remote?: string; path?: string }
+/** key: the verified canonical GitHub key (factRoute), set by the Worker only; an SSH-alias remote routes by it too (#176). */
+export interface RepoRef { remote?: string; path?: string; key?: string }
 
 /** Who is calling, after authentication. OAuth callers are the owner and may use every profile. */
 export interface Caller {
@@ -120,7 +121,13 @@ export interface AppendArgs {
 }
 
 /** capture_memory: redacted, untrusted evidence kept as a candidate outside ordinary recall. */
-export interface CaptureArgs { content: string; kind?: "observation" | "correction"; name?: string; source?: Record<string, string>; scope?: string; request_id?: string }
+/**
+ * Worker-set fields for prompt corrections (#178), never an MCP caller's: signal also queues a preference_signal review item keyed by
+ * the capture's request id (session plus text); project (`github:<owner>/<repo>`) is stored on the candidate (attrs.project) and links
+ * it part_of that project when the node exists, so a lesson from it gets the project's scope even if the node is created later.
+ */
+export interface CaptureArgs { content: string; kind?: "observation" | "correction"; name?: string; source?: Record<string, string>; scope?: string; request_id?: string;
+	signal?: boolean; project?: string }
 /** review_candidates promote or dismiss. Promotion creates the memory and links it to the capture in one transaction. */
 export interface CandidateArgs { action: "promote" | "dismiss"; candidate_id: string; into?: { name: string; type: "feedback" | "project" | "reference" | "user"; description?: string }; reason?: string; request_id?: string }
 

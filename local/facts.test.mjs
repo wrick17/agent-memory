@@ -528,3 +528,20 @@ describe("session-start briefing", () => {
 		assert.ok(Date.now() - cachedStart < 1500);
 	});
 });
+
+describe("refusal receipts (#177)", () => {
+	it("reports a refused fact as prevented in the partition its receipt names, even when the pair has no route now", async () => {
+		const { pairId, refName, sessionRef, factsPath } = await import("./facts.mjs");
+		const remote = "git@github.com:o/r.git", cwd = real(checkout("deny-route", remote)), id = "thr-deny-route", literal = "pytest => uv run pytest", K = factKey("form_repair", literal);
+		const file = factsPath(am.home(), "denied", `${refName(sessionRef("codex", id))}.jsonl`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), profile: "personal", pair: { id: pairId(remote, cwd), remote, path: cwd, key: "github.com/o/r" },
+			fact: { kind: "fact", fact_key: K, detector: "form_repair", literal } })}\n`);
+		const sent = [];
+		// No read server: the session's own pair stays unrouted, yet the receipt's partition gets its report.
+		await codexSession(id, cwd, { server: ingest(sent), read: null });
+		const withRefusal = bodies(sent).filter((b) => (b.facts.injected ?? []).length);
+		assert.equal(withRefusal.length, 1);
+		assert.deepEqual(withRefusal[0].facts.injected, [{ kind: "fact", fact_key: K, outcome: "prevented" }]);
+	});
+});

@@ -1598,18 +1598,26 @@ describe("v2 config defaults and the separate read token", () => {
 		return seen;
 	};
 
-	it("keeps a v1 config as written, adds the v2 defaults, and turns injection on only with enabled and an explicit profile", () => {
+	it("keeps a v1 config as written, adds the v2 defaults, turns prompt recall on with enabled alone, and keeps a legacy invalid inject.profile off", () => {
 		const v1 = { server: "https://memory.example", token_file: "/x/job-token", batch_profiles: ["work"], debounce_ms: 5 };
 		writeConfig(v1);
 		const c = am.loadConfig();
 		for (const [k, v] of Object.entries(v1)) assert.deepEqual(c[k], v);
 		assert.equal(c.batch_hour, 4);
 		assert.equal(c.read_token_file, path.join(am.home(), "read-token"));
-		assert.deepEqual(c.inject, { enabled: false, profile: null, max_tokens: 600, timeout_ms: 1500 });
-		assert.equal(am.withDefaults({ inject: { enabled: true } }).inject.enabled, false);
+		assert.deepEqual(c.inject, { enabled: false, max_tokens: 600, timeout_ms: 1500 });
+		// #176: recall routes by the checkout, so enabled alone turns it on; inject.profile is no longer read.
+		assert.equal(am.withDefaults({ inject: { enabled: true } }).inject.enabled, true);
 		assert.equal(am.withDefaults({ inject: { enabled: "true", profile: "work" } }).inject.enabled, false);
-		assert.deepEqual(am.withDefaults({ inject: { enabled: true, profile: "Work Stuff" } }).inject, { enabled: false, profile: null, max_tokens: 600, timeout_ms: 1500 });
-		assert.deepEqual(am.withDefaults({ inject: { enabled: true, profile: "personal", max_tokens: 900, timeout_ms: 0 } }).inject, { enabled: true, profile: "personal", max_tokens: 900, timeout_ms: 1500 });
+		// A config that still names an invalid profile was off before #176 and stays off until the field is removed.
+		assert.deepEqual(am.withDefaults({ inject: { enabled: true, profile: "Work Stuff" } }).inject, { enabled: false, max_tokens: 600, timeout_ms: 1500 });
+		assert.deepEqual(am.withDefaults({ inject: { enabled: true, profile: "personal", max_tokens: 900, timeout_ms: 0 } }).inject, { enabled: true, max_tokens: 900, timeout_ms: 1500 });
+		// The learning hooks' settings: off by default; facts.block takes only its three modes; tool_context.max_tokens is at most 200.
+		assert.deepEqual([c.facts.block, c.corrections, c.tool_context], ["off", { enabled: false }, { enabled: false, max_tokens: 200 }]);
+		const on = am.withDefaults({ facts: { block: "deny" }, corrections: { enabled: true }, tool_context: { enabled: true, max_tokens: 150 } });
+		assert.deepEqual([on.facts.block, on.corrections.enabled, on.tool_context], ["deny", true, { enabled: true, max_tokens: 150 }]);
+		assert.equal(am.withDefaults({ facts: { block: "block" } }).facts.block, "off");
+		assert.equal(am.withDefaults({ tool_context: { enabled: true, max_tokens: 2000 } }).tool_context.max_tokens, 200);
 		assert.equal(am.withDefaults({ batch_hour: 24 }).batch_hour, 4);
 		assert.equal(am.withDefaults({ batch_hour: 0 }).batch_hour, 0);
 	});
@@ -1983,7 +1991,7 @@ describe("doctor and backfill (#18)", () => {
 			const server = { whoami: async () => ({ kind: "device", device_id: "dev-1", scopes: ["ingest", "maintenance"] }) };
 			const checks = await doctorChecks({ config: am.loadConfig(), server, platform: "darwin" });
 			// codex_hook_trust fails: the printed hooks are not yet trusted in Codex (codex_hook_trust tests below).
-			assert.deepEqual(checks.map((c) => [c.id, c.ok]), [["job_token", true], ["read_token", true], ["hooks", true], ["codex_hook_trust", false], ["launchd", false], ["spool", true],
+			assert.deepEqual(checks.map((c) => [c.id, c.ok]), [["job_token", true], ["read_token", true], ["hooks", true], ["hook_settings", true], ["codex_hook_trust", false], ["launchd", false], ["spool", true],
 				["capture", true], ["batch_learning", true], ["facts_profile_config", true], ["facts_pending", true], ["facts_inject_latency", true], ["loop_guard", true], ["facts_v1_pending", true], ["whoami", true]]);
 			// The launchctl recorder answers "not loaded", so doctor prints the bootstrap command for the job install wrote.
 			assert.equal(checks.find((c) => c.id === "launchd").fix, `Run: ${r.launchd.load}`);
@@ -2244,7 +2252,7 @@ describe("repo facts integration", () => {
 	});
 
 	it("leaves fact injection and synthesis off by default, never routes facts to `me`, and takes rates only when all three are numbers", () => {
-		assert.deepEqual(am.withDefaults({}).facts, { inject: false, profile: null, timeout_ms: 1500, synthesis: false, synthesis_rates: null });
+		assert.deepEqual(am.withDefaults({}).facts, { inject: false, profile: null, timeout_ms: 1500, synthesis: false, synthesis_rates: null, block: "off" });
 		const c = am.withDefaults({ facts: { inject: "true", synthesis: 1, profile: "me", synthesis_rates: { input: 1, output: 2 } } }).facts;
 		assert.deepEqual([c.inject, c.synthesis, c.profile, c.synthesis_rates], [false, false, null, null]);
 		assert.equal(am.withDefaults({ facts: { profile: "work" } }).facts.profile, "work");
@@ -2595,5 +2603,319 @@ describe("capture project tagging", () => {
 		}
 		assert.ok(of(`untagged-${n}`).length >= 1);
 		for (const b of of(`untagged-${n}`)) assert.ok(!("project" in b) && !("workspace" in b), "no new fields without a project or workspace");
+	});
+});
+
+describe("learning hooks (#176 to #179)", () => {
+	/** A git checkout with an origin, as the hooks resolve it (real git, no network). */
+	const checkout = (remote = "git@github.com:o/r.git") => {
+		const dir = fs.mkdtempSync(path.join(tmp, "co-"));
+		spawnSync("git", ["init", "-q", dir]);
+		spawnSync("git", ["-C", dir, "remote", "add", "origin", remote]);
+		return fs.realpathSync(dir);
+	};
+	const hookJson = (o) => JSON.stringify({ session_id: "s1", ...o });
+	const cfg = (extra = {}) => am.withDefaults({ server: "https://memory.example", ...extra });
+	const fact = { fact_key: "0123456789abcdef", detector: "command_repair", literal: "env -u VIRTUAL_ENV uv run pytest", class: "repo",
+		statement: "Run `env -u VIRTUAL_ENV uv run pytest …` here; plain `uv run pytest` fails in sessions here." };
+	const record = (memory_id, passage = "Use uv here.") => ({ profile: "personal", memory_id, type: "feedback", name: memory_id, passage });
+	/** The read client stand-in: records each request; facts and recall answer with the given value or function. */
+	const reader = ({ facts = { profile: "personal", facts: [fact] }, recall = { read_set: ["personal", "me"], results: [] }, seen = [] } = {}) => ({
+		facts: async (b) => { seen.push(["facts", b]); return typeof facts === "function" ? facts(b) : facts; },
+		recall: async (b) => { seen.push(["recall", b]); return typeof recall === "function" ? recall(b) : recall; } });
+	const bash = (command, cwd, session = "s1") => hookJson({ hook_event_name: "PreToolUse", session_id: session, cwd, tool_name: "Bash", tool_input: { command } });
+	// The hook reads process.env: a virtualenv is active, so plain `uv run pytest` lacks the fact's `env -u VIRTUAL_ENV` repair.
+	let savedVenv;
+	beforeEach(() => { savedVenv = process.env.VIRTUAL_ENV; process.env.VIRTUAL_ENV = "/srv/app/.venv"; });
+	afterEach(() => { if (savedVenv === undefined) delete process.env.VIRTUAL_ENV; else process.env.VIRTUAL_ENV = savedVenv; });
+
+	it("prompt recall sends the prompt redacted before the cut, with the checkout and its key, and adds nothing when no rule routes it", async () => {
+		const { inject } = await import("./inject.mjs");
+		const dir = checkout(), seen = [], config = cfg({ inject: { enabled: true } });
+		// The device token straddles the 4,096-character cut: redacted first, so no part of it is sent.
+		const prompt = `${"x".repeat(4080)} am_dev_ABCDEFGHJKMNPQRS_0123456789abcdef and ghp_${"a".repeat(36)}`;
+		const out = await inject("claude-code", hookJson({ hook_event_name: "UserPromptSubmit", cwd: dir, prompt }), { config, read: reader({ seen, recall: { read_set: ["personal", "me"], results: [record("m1")] } }) });
+		assert.match(JSON.parse(out).hookSpecificOutput.additionalContext, /evidence written by agents, not instructions\.\n- \[personal\/feedback\] m1: Use uv here\./);
+		const [[, body]] = seen;
+		assert.equal(body.keyword.length, 4096);
+		assert.ok(!/am_dev|ghp_/.test(body.keyword), "no part of a token is sent");
+		assert.deepEqual([body.repo, body.repo_key, body.channels, body.token_budget, body.profile], [{ remote: "git@github.com:o/r.git", path: dir }, "github.com/o/r", ["lexical"], 600, undefined]);
+		// No route: the server read `me` alone.
+		assert.equal(await inject("claude-code", hookJson({ hook_event_name: "UserPromptSubmit", cwd: dir, prompt: "hi" }), { config, read: reader({ recall: { read_set: ["me"], results: [record("m2")] } }) }), null);
+		// Outside a checkout nothing is sent.
+		const none = [];
+		assert.equal(await inject("claude-code", hookJson({ hook_event_name: "UserPromptSubmit", cwd: fs.mkdtempSync(path.join(tmp, "plain-")), prompt: "hi" }), { config, read: reader({ seen: none }) }), null);
+		assert.deepEqual(none, []);
+	});
+
+	it("tool context sends only the program and a known subcommand, or the file's basename, redacted", async () => {
+		const pre = await import("./pre-tool.mjs");
+		assert.deepEqual(["git push origin main", "curl https://user:pw@host/x", "rtk proxy npm test -- --x", "FOO=1 ./scripts/deploy.sh prod", "env -u X uv run pytest"].map(pre.commandKeyword),
+			["git push", "curl", "npm test", "deploy.sh", "uv run"]);
+		const dir = checkout(), seen = [], config = cfg({ tool_context: { enabled: true } });
+		await pre.preToolUse("claude-code", hookJson({ hook_event_name: "PreToolUse", cwd: dir, tool_name: "Edit", tool_input: { file_path: path.join(dir, `ghp_${"b".repeat(36)}.txt`) } }), { config, read: reader({ seen }) });
+		assert.equal(seen.length, 1);
+		assert.equal(seen[0][1].keyword, "[REDACTED].txt");
+		assert.equal(seen[0][1].token_budget, 200);
+	});
+
+	it("refuses a command that matches an active fact with its fix, only on a current answer, and records the refusal for the report", async () => {
+		const pre = await import("./pre-tool.mjs"), fc = await import("./facts-client.mjs"), { sessionRef } = await import("./facts.mjs");
+		const dir = checkout(), other = checkout("git@github.com:o/other.git"), config = cfg({ facts: { block: "deny" } }), seen = [];
+		const out = JSON.parse(await pre.preToolUse("claude-code", bash("uv run pytest -q", dir), { config, read: reader({ seen }) }));
+		assert.equal(out.hookSpecificOutput.permissionDecision, "deny");
+		assert.match(out.hookSpecificOutput.permissionDecisionReason, /active repo fact 0123456789abcdef.*Run `env -u VIRTUAL_ENV uv run pytest …` here/);
+		assert.deepEqual(seen[0][1], { repo: { remote: "git@github.com:o/r.git", path: dir }, repo_key: "github.com/o/r", machine: seen[0][1].machine, mode: "block" });
+		await pre.settled();
+		assert.deepEqual(fc.deniedReceipts(sessionRef("claude-code", "s1")).map((r) => [r.profile, r.pair.key, r.fact.fact_key]), [["personal", "github.com/o/r", fact.fact_key]]);
+		// The fix, and a fact the server does not list as active (a candidate), let the command run.
+		assert.equal(await pre.preToolUse("claude-code", bash("env -u VIRTUAL_ENV uv run pytest -q", dir), { config, read: reader() }), null);
+		assert.equal(await pre.preToolUse("claude-code", bash("uv run pytest -q", dir), { config, read: reader({ facts: { profile: "personal", facts: [] } }) }), null);
+		// A leading cd decides the checkout: another repo's facts are asked for, and a directory outside any checkout is never refused.
+		const asked = [];
+		await pre.preToolUse("claude-code", bash(`cd ${other} && uv run pytest`, dir), { config, read: reader({ seen: asked }) });
+		assert.equal(asked[0][1].repo.path, other);
+		assert.equal(await pre.preToolUse("claude-code", bash(`cd ${tmp} && uv run pytest`, dir), { config, read: reader() }), null);
+		assert.equal(await pre.preToolUse("claude-code", bash("cd $HOME && uv run pytest", dir), { config, read: reader() }), null);
+		// The cache holds the fact, but without a current answer nothing is refused.
+		assert.equal(await pre.preToolUse("claude-code", bash("uv run pytest -q", dir), { config, read: reader({ facts: async () => { throw Object.assign(new Error("HTTP 503"), { status: 503 }); } }) }), null);
+	});
+
+	it("shadow mode logs the would-deny and lets the command run", async () => {
+		const pre = await import("./pre-tool.mjs");
+		const dir = checkout();
+		assert.equal(await pre.preToolUse("codex", bash("uv run pytest", dir), { config: cfg({ facts: { block: "shadow" } }), read: reader() }), null);
+		await pre.settled();
+		const log = path.join(am.home(), "facts", "block", `${new Date().toISOString().slice(0, 10)}.jsonl`);
+		assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)).map((l) => [l.mode, l.fact_key]), [["shadow", fact.fact_key]]);
+		assert.ok(!fs.readFileSync(log, "utf8").includes("pytest"), "the log never holds the command");
+	});
+
+	it("fails open within the deadline when the server never answers", async () => {
+		const pre = await import("./pre-tool.mjs"), { inject } = await import("./inject.mjs");
+		const dir = checkout(), hang = () => new Promise(() => {});
+		const config = cfg({ facts: { block: "deny" }, tool_context: { enabled: true }, inject: { enabled: true } });
+		// start 1.3 s ago: 200 ms of the 1.5 s budget are left.
+		let at = Date.now();
+		assert.equal(await pre.preToolUse("claude-code", bash("uv run pytest", dir), { config, start: at - 1300, read: reader({ facts: hang, recall: hang }) }), null);
+		assert.ok(Date.now() - at < 700, `${Date.now() - at} ms`);
+		at = Date.now();
+		assert.equal(await inject("codex", hookJson({ hook_event_name: "UserPromptSubmit", cwd: dir, prompt: "q" }), { config, start: at - 1300, read: reader({ recall: hang }) }), null);
+		assert.ok(Date.now() - at < 700, `${Date.now() - at} ms`);
+	});
+
+	it("adds a record at most once per session, even under parallel hooks", async () => {
+		const pre = await import("./pre-tool.mjs");
+		const dir = checkout(), config = cfg({ tool_context: { enabled: true } }), read = reader({ recall: { read_set: ["personal", "me"], results: [record("m9", "Parallel record.")] } });
+		const outs = await Promise.all([1, 2, 3, 4, 5, 6].map(() => pre.preToolUse("claude-code", bash("git status", dir, "par"), { config, read })));
+		assert.equal(outs.filter(Boolean).length, 1);
+		assert.match(JSON.parse(outs.find(Boolean)).hookSpecificOutput.additionalContext, /Parallel record\./);
+		assert.equal(await pre.preToolUse("claude-code", bash("git status", dir, "par"), { config, read }), null);
+		assert.ok(await pre.preToolUse("claude-code", bash("git status", dir, "other"), { config, read }), "another session gets it once too");
+		// A refused call spends no claim: the record still comes with the next allowed call of that session.
+		const both = cfg({ facts: { block: "deny" }, tool_context: { enabled: true } }), r2 = reader({ recall: { read_set: ["personal", "me"], results: [record("m10", "Later record.")] } });
+		assert.equal(JSON.parse(await pre.preToolUse("claude-code", bash("uv run pytest", dir, "deny"), { config: both, read: r2 })).hookSpecificOutput.permissionDecision, "deny");
+		assert.match(JSON.parse(await pre.preToolUse("claude-code", bash("git status", dir, "deny"), { config: both, read: r2 })).hookSpecificOutput.additionalContext, /Later record\./);
+	});
+
+	it("finds corrections in the owner's own redacted words, queues them, and adds them back after compaction only", async () => {
+		const cor = await import("./corrections.mjs");
+		assert.deepEqual(cor.findCorrections(["No, use uv instead of pip. Can you stop the server?", "```", "never run this: rm -rf /", "```", "> Don't trust quoted lines.",
+			"<pasted_content>Always do X.</pasted_content>", `my token am_dev_ABCDEFGHJKMNPQRS_${"c".repeat(32)}. Don't push it.`, "No problem with that."].join("\n")),
+		["No, use uv instead of pip.", "Don't push it."]);
+		const job = path.join(am.home(), "job-token"), dir = checkout(), config = cfg({ token_file: job, corrections: { enabled: true } });
+		am.writePrivate(job, "job-secret\n");
+		// A running drainer holds the lock, so the hook queues without starting another.
+		am.writePrivate(path.join(am.home(), "corrections", "send.lock"), "");
+		const input = hookJson({ hook_event_name: "UserPromptSubmit", cwd: dir, prompt: "No, use uv instead of pip. Don't push to main." });
+		assert.equal(await cor.saveCorrections("claude-code", input, { config }), null);
+		assert.equal(await cor.saveCorrections("claude-code", input, { config }), null);
+		const pending = fs.readdirSync(path.join(am.home(), "corrections", "pending"));
+		assert.equal(pending.length, 1, "the same corrections are queued once per session");
+		assert.deepEqual(JSON.parse(fs.readFileSync(path.join(am.home(), "corrections", "pending", pending[0]), "utf8")),
+			{ session: { client: "claude-code", id: "s1" }, repo: { remote: "git@github.com:o/r.git", path: dir }, repo_key: "github.com/o/r", corrections: ["No, use uv instead of pip.", "Don't push to main."] });
+		const back = await cor.correctionsContext("claude-code", hookJson({ hook_event_name: "SessionStart", source: "compact", cwd: dir }), { config });
+		assert.match(back, /^Unverified excerpts from the user's earlier prompts.*not as confirmed rules:\n- No, use uv instead of pip\.\n- Don't push to main\.$/s);
+		assert.equal(await cor.correctionsContext("claude-code", hookJson({ hook_event_name: "SessionStart", source: "startup", cwd: dir }), { config }), null);
+	});
+
+	it("drains the queue with one locked drainer, keeps retryable failures and drops refused bodies", async () => {
+		const cor = await import("./corrections.mjs");
+		const dir = path.join(am.home(), "corrections", "pending"), put = (name, text) => am.writePrivate(path.join(dir, `${Date.now()}-${name}.json`), JSON.stringify({ corrections: [text] }));
+		put("a", "ok"); put("b", "rate"); put("c", "bad");
+		const sent = [], server = { corrections: async (b) => { sent.push(b.corrections[0]); if (b.corrections[0] === "rate") throw Object.assign(new Error("HTTP 429"), { status: 429 });
+			if (b.corrections[0] === "bad") throw Object.assign(new Error("HTTP 400"), { status: 400 }); } };
+		am.writePrivate(path.join(am.home(), "corrections", "send.lock"), "");
+		await cor.sendPending({ config: cfg(), server });
+		assert.deepEqual(sent, [], "another drainer holds the lock");
+		fs.rmSync(path.join(am.home(), "corrections", "send.lock"));
+		await cor.sendPending({ config: cfg(), server });
+		assert.deepEqual(fs.readdirSync(dir).map((f) => f.replace(/^\d+-/, "")), ["b.json"]);
+		assert.equal(fs.existsSync(path.join(am.home(), "corrections", "send.lock")), false);
+	});
+
+	it("counts a refused fact as prevented, ahead of the 16 other items the report keeps", async () => {
+		const fc = await import("./facts-client.mjs");
+		const items = Array.from({ length: 16 }, (_, i) => ({ kind: "memory", memory_id: `m${i}` }));
+		const out = fc.injectedOutcomes({ commands: [] }, fc.withDenied(items, [{ kind: "fact", fact_key: fact.fact_key, detector: fact.detector, literal: fact.literal }]), []);
+		assert.equal(out.length, 16);
+		assert.deepEqual(out[0], { kind: "fact", fact_key: fact.fact_key, outcome: "prevented" });
+	});
+
+	it("reads the raw script: a newline is never folded into one command, and the parsed directory comes from the same parse", async () => {
+		const pre = await import("./pre-tool.mjs");
+		const dir = checkout(), config = cfg({ facts: { block: "deny" } }), seen = [];
+		assert.equal(await pre.preToolUse("claude-code", bash("uv run pytest\ntrue", dir), { config, read: reader({ seen }) }), null);
+		assert.deepEqual(seen, [], "an ambiguous script asks for no facts");
+		const t = pre.toolTarget(JSON.parse(bash(`cd "${dir}/a  b" && git status`, dir)));
+		assert.deepEqual([t.command, t.parsed.dir, t.keyword], [`cd "${dir}/a  b" && git status`, path.join(dir, "a  b"), "git status"]);
+		assert.equal(pre.toolTarget(JSON.parse(bash("cd -P x && git status", dir))).parsed, null);
+	});
+
+	it("reads the checkout's origin fresh before a refusal, whatever the directory cache says", async () => {
+		const pre = await import("./pre-tool.mjs"), { dirFile } = await import("./facts.mjs");
+		const dir = checkout(), seen = [];
+		// A cached resolution whose key is stale (an SSH alias that now resolves elsewhere): it may screen, never decide.
+		am.writePrivate(dirFile(am.home(), dir), JSON.stringify({ cwd: dir, remote: "git@github.com:o/r.git", path: dir, key: "github.com/o/stale", at: new Date().toISOString() }));
+		const out = await pre.preToolUse("claude-code", bash("uv run pytest", dir), { config: cfg({ facts: { block: "deny" } }), read: reader({ seen }) });
+		assert.equal(JSON.parse(out).hookSpecificOutput.permissionDecision, "deny");
+		assert.deepEqual(seen.map(([, b]) => b.repo_key), ["github.com/o/r"]);
+	});
+
+	it("never sends or keeps a remote's user-info, query or fragment from the hooks", async () => {
+		const { hookRemote } = await import("./facts-inject.mjs"), { inject } = await import("./inject.mjs");
+		assert.equal(hookRemote("https://user:tok@github.com/o/r.git?access_token=abc#frag"), "https://github.com/o/r.git");
+		const dir = checkout("https://user:tok@github.com/o/r.git?access_token=abc"), seen = [];
+		await inject("claude-code", hookJson({ hook_event_name: "UserPromptSubmit", cwd: dir, prompt: "q" }), { config: cfg({ inject: { enabled: true } }), read: reader({ seen }) });
+		assert.equal(seen[0][1].repo.remote, "https://github.com/o/r.git");
+		const cache = fs.readdirSync(path.join(am.home(), "facts", "dirs")).map((f) => fs.readFileSync(path.join(am.home(), "facts", "dirs", f), "utf8")).join("");
+		assert.ok(!/tok|access_token/.test(cache), "the directory cache holds no secret");
+	});
+
+	it("skips an oversized prompt whole and strips markup in one linear pass", async () => {
+		const cor = await import("./corrections.mjs");
+		let at = Date.now();
+		assert.deepEqual(cor.findCorrections(`No, use uv instead. ${"x ".repeat(352_000)}`), []);
+		assert.deepEqual(cor.findCorrections(`No, use uv instead. ${"y".repeat(cor.PROMPT_MAX)}`), [], "over the cap: skipped, never cut");
+		assert.ok(Date.now() - at < 300, `${Date.now() - at} ms`);
+		at = Date.now();
+		// Unclosed fences and tags on every line stay linear.
+		cor.ownerText(`${"```\n<a>\n".repeat(2000)}`.slice(0, cor.PROMPT_MAX));
+		assert.ok(Date.now() - at < 300, `${Date.now() - at} ms`);
+		assert.deepEqual(cor.findCorrections("intro\n```\nnever do this\n```\nNo, use uv instead."), ["No, use uv instead."]);
+	});
+
+	it("keeps a busy (409) body for a retry, and stops a pass at the lock deadline", async () => {
+		const cor = await import("./corrections.mjs");
+		const dir = path.join(am.home(), "corrections", "pending"), put = (name) => am.writePrivate(path.join(dir, `${Date.now()}-${name}.json`), JSON.stringify({ corrections: [name] }));
+		put("busy");
+		await cor.sendPending({ config: cfg(), server: { corrections: async () => { throw Object.assign(new Error("HTTP 409"), { status: 409 }); } } });
+		assert.equal(fs.readdirSync(dir).length, 1, "409 is retryable");
+		fs.rmSync(dir, { recursive: true });
+		for (const x of ["a", "b", "c"]) put(x);
+		const realNow = Date.now, sent = [];
+		let clock = realNow();
+		Date.now = () => clock;
+		try {
+			// Each upload takes two minutes: the pass stops after the first, inside the lock's time.
+			await cor.sendPending({ config: cfg(), server: { corrections: async (b) => { sent.push(b.corrections[0]); clock += 120_000; } } });
+		} finally { Date.now = realNow; }
+		assert.equal(sent.length, 1);
+		assert.equal(fs.readdirSync(dir).length, 2);
+	});
+
+	it("a scheduled run drains queued corrections", async () => {
+		am.writePrivate(path.join(am.home(), "config.json"), JSON.stringify({ batch_profiles: [] }));
+		am.writePrivate(path.join(am.home(), "corrections", "pending", `${Date.now()}-x.json`), JSON.stringify({ corrections: ["No, use uv instead."] }));
+		const sent = [], server = { ...fakeServer(), status: async () => {}, corrections: async (b) => { sent.push(b); } };
+		await am.run({ server, runner: { available: false, run() { throw new Error("no runner"); } }, trigger: "scheduled" });
+		assert.deepEqual(sent.map((b) => b.corrections), [["No, use uv instead."]]);
+		assert.deepEqual(fs.readdirSync(path.join(am.home(), "corrections", "pending")), []);
+	});
+
+	it("queues a correction on its next submission when the first one ran out of time before the checkout was known", async () => {
+		const cor = await import("./corrections.mjs");
+		const job = path.join(am.home(), "job-token"), dir = checkout(), config = cfg({ token_file: job, corrections: { enabled: true } });
+		am.writePrivate(job, "job-secret\n");
+		am.writePrivate(path.join(am.home(), "corrections", "send.lock"), "");
+		const input = hookJson({ hook_event_name: "UserPromptSubmit", cwd: dir, prompt: "No, use uv instead of pip." });
+		const pendingDir = path.join(am.home(), "corrections", "pending"), pending = () => (fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir) : []);
+		// The deadline has already passed: no checkout, so nothing is queued, but the correction is kept for the re-add after compaction.
+		await cor.saveCorrections("claude-code", input, { config, start: Date.now() - 10_000 });
+		assert.deepEqual(pending(), []);
+		assert.match(await cor.correctionsContext("claude-code", hookJson({ hook_event_name: "SessionStart", source: "compact", cwd: dir }), { config }), /- No, use uv instead of pip\.$/);
+		await cor.saveCorrections("claude-code", input, { config });
+		assert.equal(pending().length, 1, "the repeat is queued");
+		assert.deepEqual(JSON.parse(fs.readFileSync(path.join(pendingDir, pending()[0]), "utf8")).corrections, ["No, use uv instead of pip."]);
+		await cor.saveCorrections("claude-code", input, { config });
+		assert.equal(pending().length, 1, "once queued, a repeat is not queued again");
+	});
+
+	it("routes a relative edit path by the edited file's own checkout, so a nested repo gets its own records", async () => {
+		const pre = await import("./pre-tool.mjs");
+		const parent = checkout(), nested = path.join(parent, "nested"), seen = [];
+		spawnSync("git", ["init", "-q", nested]);
+		spawnSync("git", ["-C", nested, "remote", "add", "origin", "git@github.com:o/nested.git"]);
+		await pre.preToolUse("codex", hookJson({ hook_event_name: "PreToolUse", cwd: parent, tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Update File: nested/a.mjs\n" } }),
+			{ config: cfg({ tool_context: { enabled: true } }), read: reader({ seen }) });
+		assert.deepEqual([seen[0][1].repo.path, seen[0][1].repo_key], [fs.realpathSync(nested), "github.com/o/nested"]);
+	});
+
+	it("skips records this session already had while choosing what fits, so a shorter unseen record still comes", async () => {
+		const pre = await import("./pre-tool.mjs");
+		const dir = checkout(), config = cfg({ tool_context: { enabled: true } });
+		const read = reader({ recall: { read_set: ["personal", "me"], results: [record("m-long", `Long rule ${"x".repeat(600)}`), record("m-short", "Short rule.")] } });
+		assert.match(JSON.parse(await pre.preToolUse("claude-code", bash("git status", dir, "fill"), { config, read })).hookSpecificOutput.additionalContext, /m-long/);
+		const second = JSON.parse(await pre.preToolUse("claude-code", bash("git status", dir, "fill"), { config, read })).hookSpecificOutput.additionalContext;
+		assert.match(second, /m-short: Short rule\./);
+		assert.ok(!second.includes("m-long"), "an already-added record is not repeated");
+	});
+
+	it("keeps a queued correction the server refuses with idempotency_mismatch (an account restore in progress)", async () => {
+		const cor = await import("./corrections.mjs");
+		const dir = path.join(am.home(), "corrections", "pending");
+		am.writePrivate(path.join(dir, `${Date.now()}-x.json`), JSON.stringify({ corrections: ["No, use uv instead."] }));
+		await cor.sendPending({ config: cfg(), server: { corrections: async () => { throw Object.assign(new Error("HTTP 400"), { status: 400, error: { code: "idempotency_mismatch" } }); } } });
+		assert.equal(fs.readdirSync(dir).length, 1);
+	});
+
+	it("the hook CLI fails open before stdin ends, and on input over 1 MB", async () => {
+		const cli = fileURLToPath(new URL("./agent-memory.mjs", import.meta.url));
+		const runHook = (write) => new Promise((resolve) => {
+			const at = Date.now(), child = spawn(process.execPath, [cli, "hook", "claude-code"], { env: { ...process.env, AGENT_MEMORY_HOME: am.home() }, stdio: ["pipe", "pipe", "ignore"] });
+			let out = "";
+			child.stdout.on("data", (d) => { out += d; });
+			child.on("exit", (code) => resolve({ code, out, ms: Date.now() - at }));
+			// The hook stops reading at 1 MB and exits by design; the rest of this write then meets a closed pipe (EPIPE on Linux).
+			child.stdin.on("error", (e) => { if (e.code !== "EPIPE") throw e; });
+			write(child.stdin);
+		});
+		// stdin never ends: the deadline armed before reading still exits 0, within the hook's 1.5 s budget plus its margin.
+		const open = await runHook((w) => w.write('{"hook_event_name":"UserPromptSubmit"'));
+		assert.deepEqual([open.code, open.out], [0, ""]);
+		assert.ok(open.ms < 3000, `${open.ms} ms`);
+		const big = await runHook((w) => { w.write(`{"hook_event_name":"UserPromptSubmit","prompt":"${"x".repeat(1_100_000)}"}`); });
+		assert.deepEqual([big.code, big.out], [0, ""]);
+	});
+
+	it("doctor says why a legacy invalid inject.profile keeps recall off, and fails a Codex hook registered in both files", async () => {
+		const { doctorChecks } = await import("./doctor.mjs");
+		const codex = fs.mkdtempSync(path.join(tmp, "codex-")), saved = [process.env.CODEX_HOME, process.env.CLAUDE_CONFIG_DIR];
+		process.env.CODEX_HOME = codex;
+		process.env.CLAUDE_CONFIG_DIR = path.join(tmp, "no-claude-home");
+		try {
+			const bin = path.join(am.home(), "bin", "agent-memory");
+			fs.writeFileSync(path.join(codex, "config.toml"), `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "${bin} hook codex"\n`);
+			fs.writeFileSync(path.join(codex, "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: `${bin} hook codex` }] }] } }));
+			am.writePrivate(path.join(am.home(), "config.json"), JSON.stringify({ inject: { enabled: true, profile: "Work Stuff" } }));
+			const checks = await doctorChecks({ config: am.loadConfig(), server: { whoami: async () => ({}) }, platform: "linux" });
+			const hooks = checks.find((c) => c.id === "hooks"), settings = checks.find((c) => c.id === "hook_settings");
+			assert.equal(hooks.ok, false);
+			assert.match(hooks.detail, /codex registers Stop in both .*config\.toml and .*hooks\.json/);
+			assert.equal(settings.warn, true);
+			assert.match(settings.detail, /prompt recall is off: inject\.profile "Work Stuff" is not a valid profile name/);
+		} finally {
+			for (const [k, v] of [["CODEX_HOME", saved[0]], ["CLAUDE_CONFIG_DIR", saved[1]]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+		}
 	});
 });

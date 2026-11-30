@@ -576,11 +576,20 @@ function capture(tx: Tx, a: CaptureArgs): WriteOutput {
 		recorded_at, created_at, updated_at, source_platform, updated_source_platform, seq)
 		VALUES (?, 'other', 'capture', ?, ?, ?, ?, ?, 'candidate', 'agent', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, a.scope !== undefined ? scopeOf(a.scope) : "default", name, normalizeName(name), a.kind ?? "observation",
-		JSON.stringify({ capture_kind: a.kind ?? "observation", source: a.source ?? {}, review: "pending" }), a.content.length, hash, hash, hash,
+		JSON.stringify({ capture_kind: a.kind ?? "observation", source: a.source ?? {}, review: "pending", ...(a.project ? { project: a.project } : {}) }), a.content.length, hash, hash, hash,
 		tx.now, tx.now, tx.now, tx.ctx.platform, tx.ctx.platform, tx.seq);
 	chunks(a.content).forEach((body, chunk) => tx.run(
 		"INSERT INTO texts (node_id, part, revision, chunk, body, request_id, actor, created_at, lane, seq) VALUES (?, 'capture', 1, ?, ?, ?, ?, ?, 'capture', ?)",
 		id, chunk, body, tx.requestId, tx.ctx.actor, tx.now, tx.seq));
+	// #178: the batch judges a prompt correction like a digest's corrections, from this capture's text. The item is keyed by the capture's
+	// identity (its request id: session plus text), so the same words in another session get their own review.
+	if (a.signal) tx.run("INSERT OR IGNORE INTO maintenance (kind, subjects, fingerprint, created_at, seq) VALUES ('preference_signal', ?, ?, ?, ?)",
+		JSON.stringify([id]), `preference_signal:${tx.requestId ?? `capture:${id}`}`, tx.now, tx.seq);
+	// The routed project (an active node with the key, exact case first), so learningFor scopes a lesson from it to the project.
+	const project = a.project ? tx.sql.exec<{ id: string }>("SELECT id FROM nodes WHERE key = ? COLLATE NOCASE AND kind = 'project' AND status = 'active' ORDER BY key = ? DESC, rowid LIMIT 1",
+		a.project, a.project).toArray()[0] : undefined;
+	if (project) tx.run("INSERT INTO edges (src, rel, dst, dst_profile, basis, recorded_at, actor, request_id, seq) VALUES (?, 'part_of', ?, '', 'identifier', ?, ?, ?, ?)",
+		id, project.id, tx.now, tx.ctx.actor, tx.requestId, tx.seq);
 	const activityId = activity(tx, "capture", `captured ${a.kind ?? "observation"} '${name}'`, [id]);
 	return { result: { ok: true, capture_id: id, status: "candidate", activity_id: activityId }, created: [id], embedDue: false };
 }
