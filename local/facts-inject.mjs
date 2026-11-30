@@ -10,8 +10,8 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 // agent-memory.mjs is the running CLI, so this import costs nothing at SessionStart; facts.mjs is small. Nothing heavier loads here.
-import { home, readJson, readServer, safeRemote } from "./agent-memory.mjs";
-import { DIR_TTL_MS, dirFile, factsPath, machineId, pairId, rememberDir, rememberRoute, repoKey, saveInjected, sessionRef } from "./facts.mjs";
+import { home, readServer, safeRemote } from "./agent-memory.mjs";
+import { DIR_TTL_MS, dirFile, factsPath, machineId, pairId, rememberRoute, repoKey, saveInjected, sessionRef } from "./facts.mjs";
 
 export const FACTS_INJECT = Object.freeze({ facts: 4, tokens: 150, timeout_ms: 1500 });
 const CLIENTS = new Set(["claude-code", "codex"]);
@@ -28,23 +28,24 @@ const run = (cmd, args, ms, signal) => new Promise((resolve) => {
 });
 
 /**
- * A checkout's origin remote as git reports it, its top level and its GitHub repo key (as repoKey gives it), with git and any SSH alias
- * lookup (`ssh -G`, as sshHostname runs it) run asynchronously within the deadline. Null on any failure or without a GitHub key.
- * @returns {Promise<{ remote: string, top: string | null, key: string } | null>}
+ * A checkout's origin remote as git reports it, its top level and its GitHub repo key (as repoKey gives it, null for another host or an
+ * alias that does not resolve to GitHub), with git and any SSH alias lookup (`ssh -G`, as sshHostname runs it) run asynchronously within
+ * the deadline. Null on any failure or without an origin.
+ * @returns {Promise<{ remote: string, top: string | null, key: string | null } | null>}
  */
 export async function remoteKeyOf(cwd, deadline, signal, { repoKey }) {
 	const left = () => deadline - Date.now();
 	const [out, top] = await Promise.all([run("git", ["-C", cwd, "remote", "get-url", "origin"], left(), signal), run("git", ["-C", cwd, "rev-parse", "--show-toplevel"], left(), signal)]);
-	const remote = out?.trim(), found = { remote, top: top?.trim() || null };
+	// The key is read from the remote without user-info, query or fragment (hookRemote), as the hooks keep and send it.
+	const remote = out?.trim() ? hookRemote(out.trim()) : null, found = { remote, top: top?.trim() || null };
 	if (!remote) return null;
 	let alias = null;
 	const key = repoKey(remote, { resolveHost: (h) => { alias = h; return null; } });
-	if (key || !alias) return key ? { ...found, key } : null;
+	if (key || !alias) return { ...found, key: key ?? null };
 	// repoKey checked the alias against its host pattern before asking for it, so no option-like value reaches ssh.
 	const ssh = await run("ssh", ["-G", "--", alias], left(), signal);
 	const host = /^hostname (\S+)$/m.exec(ssh ?? "")?.[1]?.toLowerCase() ?? null;
-	const resolved = host ? repoKey(remote, { resolveHost: () => host }) : null;
-	return resolved ? { ...found, key: resolved } : null;
+	return { ...found, key: (host ? repoKey(remote, { resolveHost: () => host }) : null) ?? null };
 }
 
 /** The hook output for these facts, or null. Facts are taken in the server's order until the next would pass the budget. */
@@ -64,19 +65,36 @@ export function factsOutput(facts) {
 	return JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: `${LABEL}\n${lines.join("\n")}` } });
 }
 
+const fsp = fs.promises;
+/**
+ * A remote as the hooks keep and send it: safeRemote's user-info stripping, and no query string or fragment, which can carry a token.
+ * Capture keeps safeRemote unchanged, so its routing stays as it was.
+ */
+export const hookRemote = (remote) => (typeof remote === "string" ? safeRemote(remote.trim().replace(/[?#].*$/s, "")) : remote);
+/** A private file written atomically without blocking the event loop (writePrivate's async twin). */
+const writeAsync = async (file, data) => {
+	await fsp.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+	await fsp.writeFile(tmp, data, { mode: 0o600 });
+	await fsp.rename(tmp, file);
+};
+const readText = async (file) => { try { return await fsp.readFile(file, "utf8"); } catch { return null; } };
+const exists = async (p) => { try { await fsp.access(p); return true; } catch { return false; } };
+
 /**
  * The origin URL a checkout's git config names, read from the files (no git): `.git/config`, or for a worktree (`.git` file) the
  * common directory's config. Null when it cannot be read; an `insteadOf` rewrite is not applied, so such a remote never matches.
+ * Asynchronous, so a slow filesystem never holds up the hook's deadline.
  */
-function originFromConfig(top) {
+async function originFromConfig(top) {
 	try {
 		let dir = path.join(top, ".git");
-		if (fs.statSync(dir).isFile()) {
-			dir = path.resolve(top, /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dir, "utf8"))?.[1]?.trim() ?? "");
-			const common = path.join(dir, "commondir");
-			if (fs.existsSync(common)) dir = path.resolve(dir, fs.readFileSync(common, "utf8").trim());
+		if ((await fsp.stat(dir)).isFile()) {
+			dir = path.resolve(top, /^gitdir:\s*(.+)$/m.exec(await fsp.readFile(dir, "utf8"))?.[1]?.trim() ?? "");
+			const common = await readText(path.join(dir, "commondir"));
+			if (common !== null) dir = path.resolve(dir, common.trim());
 		}
-		const section = /^\[remote "origin"\][^\n]*\n([\s\S]*?)(?=^\s*\[|(?![\s\S]))/m.exec(fs.readFileSync(path.join(dir, "config"), "utf8"))?.[1] ?? "";
+		const section = /^\[remote "origin"\][^\n]*\n([\s\S]*?)(?=^\s*\[|(?![\s\S]))/m.exec(await fsp.readFile(path.join(dir, "config"), "utf8"))?.[1] ?? "";
 		return /^\s*url\s*=\s*(\S+)\s*$/m.exec(section)?.[1] ?? null;
 	} catch { return null; }
 }
@@ -84,18 +102,54 @@ function originFromConfig(top) {
 /**
  * The cached resolution of a directory, only when it still names the same checkout: fresh, the nearest `.git` above the directory is the
  * cached toplevel (so no newer nested checkout), and that checkout's configured origin is still the cached remote. Anything else is
- * unsure, and the caller resolves with git within the deadline.
+ * unsure, and the caller resolves with git within the deadline. File reads are asynchronous.
  */
-function cachedRepo(cwd) {
-	const c = readJson(dirFile(home(), cwd), null);
+async function cachedRepo(cwd) {
+	let c = null;
+	try { c = JSON.parse(await readText(dirFile(home(), cwd)) ?? "null"); } catch { return null; }
 	if (c?.cwd !== cwd || !c.key || !c.path || !c.remote || !(Date.now() - Date.parse(c.at) < DIR_TTL_MS)) return null;
 	try {
-		let t = fs.realpathSync(cwd);
-		while (!fs.existsSync(path.join(t, ".git")) && path.dirname(t) !== t) t = path.dirname(t);
-		if (t !== c.path || !fs.existsSync(path.join(t, ".git"))) return null;
+		let t = await fsp.realpath(cwd);
+		while (!(await exists(path.join(t, ".git"))) && path.dirname(t) !== t) t = path.dirname(t);
+		if (t !== c.path || !(await exists(path.join(t, ".git")))) return null;
 	} catch { return null; }
-	const url = originFromConfig(c.path);
-	return url && safeRemote(url) === c.remote ? { remote: c.remote, top: c.path, key: c.key } : null;
+	const url = await originFromConfig(c.path);
+	return url && hookRemote(url) === c.remote ? { remote: c.remote, top: c.path, key: c.key } : null;
+}
+
+/** Resolves with p, or with null once the deadline passes first. */
+const within = (p, deadline) => { let t; return Promise.race([p, new Promise((r) => { t = setTimeout(r, Math.max(0, deadline - Date.now()), null); })]).finally(() => clearTimeout(t)); };
+
+/**
+ * The checkout a hook's cwd is in, as the brief routes it: { remote (credentials stripped), path (top level), key (GitHub repo key, null
+ * for another host), id (pairId) }. The cached resolution when it still names the same checkout (async file reads, given up at the
+ * deadline); else git, async and killed at the deadline or when signal aborts, and a GitHub result is cached for the next hook. Null
+ * without an origin, on failure or past the deadline.
+ * Shared by the session-start brief and the routed recall hooks (inject.mjs routedRecall).
+ * @param {string} cwd @param {number} deadline epoch ms @param {AbortSignal} signal
+ * @returns {Promise<{ remote: string, path: string, key: string | null, id: string } | null>}
+ */
+export async function checkoutOf(cwd, deadline, signal) {
+	if (typeof cwd !== "string" || !cwd) return null;
+	const cached = await within(cachedRepo(cwd), deadline);
+	const repo = cached ?? (Date.now() < deadline ? await remoteKeyOf(cwd, deadline, signal, { repoKey }) : null);
+	if (!repo?.top || !repo.remote) return null;
+	const pair = { remote: hookRemote(repo.remote), path: repo.top, key: repo.key ?? null };
+	// The directory's cache, as facts.mjs rememberDir writes it, but asynchronously: a slow disk never holds the hook.
+	if (!cached && pair.key) await writeAsync(dirFile(home(), cwd), JSON.stringify({ cwd, remote: pair.remote, path: pair.path, key: pair.key, at: new Date().toISOString() })).catch(() => {});
+	return { ...pair, id: pairId(pair.remote, pair.path) };
+}
+
+/**
+ * The checkout a directory is in, read fresh with git (and `ssh -G` for an SSH alias) within the deadline, never from the cache; for a
+ * decision that refuses a call. Same shape as checkoutOf; null on any failure.
+ */
+export async function freshCheckout(cwd, deadline, signal) {
+	if (typeof cwd !== "string" || !cwd || Date.now() >= deadline) return null;
+	const repo = await remoteKeyOf(cwd, deadline, signal, { repoKey });
+	if (!repo?.top || !repo.remote) return null;
+	const pair = { remote: hookRemote(repo.remote), path: repo.top, key: repo.key ?? null };
+	return { ...pair, id: pairId(pair.remote, pair.path) };
 }
 
 /** The largest block printed; the server bounds it far below this. */
@@ -119,30 +173,27 @@ function logOutcome(ms, outcome) {
  * /v1/facts on a 404; its routed profile is cached for the (remote, path) pair, and the items it gave are saved per session and
  * partition. Those files and one latency line are this hook's only writes.
  * @param {"claude-code" | "codex"} client @param {string} input raw hook JSON
- * @param {{ config: object, read?: { brief?(body: object, o?: { timeoutMs?: number }): Promise<object>, facts(body: object, o?: { timeoutMs?: number }): Promise<object> } }} opts
+ * @param {{ config: object, start?: number, read?: { brief?(body: object, o?: { timeoutMs?: number }): Promise<object>, facts(body: object, o?: { timeoutMs?: number }): Promise<object> } }} opts
  * @returns {Promise<string | null>}
  */
-export async function injectFacts(client, input, { config, read } = {}) {
+export async function injectFacts(client, input, { config, read, start = Date.now() } = {}) {
 	let timer, outcome = null;
-	const stop = new AbortController(), started = Date.now();
+	const stop = new AbortController(), started = start;
 	try {
 		if (!CLIENTS.has(client) || config?.facts?.inject !== true) return null;
 		const ms = Number.isInteger(config.facts.timeout_ms) && config.facts.timeout_ms > 0 ? config.facts.timeout_ms : FACTS_INJECT.timeout_ms;
+		// The deadline counts from the hook process's start (start), so loading the config and this module spends from it too.
 		const deadline = started + ms;
-		const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms, timedOut); });
+		const timeout = new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now()), timedOut); });
 		const work = (async () => {
 			const h = JSON.parse(input);
 			if (h?.hook_event_name !== "SessionStart" || typeof h.cwd !== "string") return null;
 			outcome = "error";
 			// The cached resolution of this directory when it still names the same checkout (file reads only, no git); else git, async
 			// and bounded by the deadline: a slow git or ssh is killed, never waited for.
-			const cached = cachedRepo(h.cwd), fresh = !!cached;
-			const repo = cached ?? await remoteKeyOf(h.cwd, deadline, stop.signal, { repoKey });
-			if (!repo?.key || !repo.top) { outcome = "no_repo"; return null; }
+			const pair = await checkoutOf(h.cwd, deadline, stop.signal);
+			if (!pair?.key) { outcome = "no_repo"; return null; }
 			if (Date.now() >= deadline) return null;
-			const pair = { remote: safeRemote(repo.remote), path: repo.top, key: repo.key };
-			if (!fresh) try { rememberDir(home(), h.cwd, pair); } catch { /* only speeds up the next start */ }
-			pair.id = pairId(pair.remote, pair.path);
 			const route = { repo: { remote: pair.remote, path: pair.path }, repo_key: pair.key, machine: machineId(home()) }, server = read ?? readServer(config);
 			const left = () => ({ timeoutMs: Math.max(1, deadline - Date.now()) });
 			let reply = null;

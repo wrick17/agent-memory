@@ -211,3 +211,77 @@ describe("determinism and isolation", () => {
 		for (const k of Object.keys(T.FACT_LITERAL)) assert.equal(D.FACT_LITERAL[k].source, T.FACT_LITERAL[k].source, k);
 	});
 });
+
+describe("the PreToolUse command check (#177, wouldRepeat)", () => {
+	const learned = { detector: "learned", literal: "x", signature: { head: "pytest", scope: ["pytest"], confirm: ["no module named"], fix: "uv run pytest" } };
+	const repair = { detector: "command_repair", literal: "env -u VIRTUAL_ENV uv run pytest" };
+
+	it("refuses only a plain single command, or the first step of an && chain, that has the failing shape", () => {
+		for (const c of ["pytest -q", "cd /srv/app && pytest", "FOO=1 pytest", "'pytest' -q"]) assert.equal(D.wouldRepeat(c, learned), true, c);
+		assert.equal(D.wouldRepeat("uv run pytest -q", repair), true);
+		assert.equal(D.wouldRepeat(D.parseCommand("cd /w/a && uv run pytest && ls", "/w"), repair), true);
+	});
+
+	it("never refuses the fix, a quoted fix, the program inside another command's arguments, or a compound or ambiguous command", () => {
+		for (const c of ["uv run pytest", "uv run \"pytest\" -q", "echo pytest", "git commit -m pytest", "true || pytest", "pytest | tee out", "ls; pytest",
+			"pytest $(cat args)", "pytest `x`", "pytest > log", "pytest &", "bash -c 'true || pytest'", "pytest <<EOF\nx\nEOF"]) assert.equal(D.wouldRepeat(c, learned), false, c);
+		for (const c of ["env -u VIRTUAL_ENV uv run pytest -q", "uv run pytest; ls", "ls && uv run pytest"]) assert.equal(D.wouldRepeat(c, repair), false, c);
+		// Facts without a fix never refuse.
+		assert.equal(D.wouldRepeat("rg x", { detector: "unavailable_tool", literal: "rg" }), false);
+	});
+
+	it("parses once, bounds the input and reads only the first two arguments for the head", () => {
+		const parsed = D.parseCommand(`uv run pytest ${"arg ".repeat(900)}`);
+		assert.equal(parsed.head, "uv run pytest");
+		assert.equal(D.wouldRepeat(parsed, repair), true);
+		assert.equal(D.parseCommand(`pytest ${"a".repeat(D.CHECK_MAX)}`), null);
+		const at = Date.now();
+		D.parseCommand(`git ${"x ".repeat(1900)}`);
+		assert.ok(Date.now() - at < 200, "linear in the command's length");
+	});
+});
+
+describe("the command check reads the raw script once (second review)", () => {
+	const form = { detector: "form_repair", literal: "pytest => uv run pytest" };
+	const learned = { detector: "learned", literal: "x", signature: { head: "npm test", scope: ["npm test"], confirm: ["unknown option"], fix: "npm test -- --run" } };
+
+	it("never folds whitespace: a newline or a quoted double space stays what the shell sees", () => {
+		assert.equal(D.parseCommand("pytest\ntrue", "/w"), null);
+		assert.equal(D.wouldRepeat(D.parseCommand("pytest\ntrue", "/w") ?? "pytest\ntrue", form), false);
+		assert.equal(D.parseCommand('cd "/srv/a  b" && pytest', "/w").dir, "/srv/a  b");
+		assert.equal(D.parseCommand("cd /w/sub && pytest", "/w").dir, "/w/sub");
+		assert.equal(D.parseCommand("pytest", null).dir, null);
+	});
+
+	it("treats a cd with flags, a parent step, a home or a relative path without a base as ambiguous", () => {
+		for (const c of ["cd -P /x && pytest", "cd -L /x && pytest", "cd ../x && pytest", "cd /x/../y && pytest", "cd ~ && pytest", "cd && pytest", "pushd /x && pytest"])
+			assert.equal(D.parseCommand(c, "/w"), null, c);
+		assert.equal(D.parseCommand("cd x && pytest", null), null);
+	});
+
+	it("matches launcher facts only on a bare program, and lets a command that already runs a learned fix through", () => {
+		assert.equal(D.wouldRepeat(D.parseCommand("pytest -q", "/w"), form), true);
+		for (const c of ["./.venv/bin/pytest -q", "/usr/bin/pytest", ".venv/bin/pytest"]) assert.equal(D.wouldRepeat(D.parseCommand(c, "/w"), form), false, c);
+		assert.equal(D.wouldRepeat(D.parseCommand("npm test", "/w"), learned), true);
+		for (const c of ["npm test -- --run", "npm test -- --reporter=dot --run", "npm test -- --run --reporter=dot"]) assert.equal(D.wouldRepeat(D.parseCommand(c, "/w"), learned), false, c);
+		// A fix the parser cannot read never refuses.
+		assert.equal(D.wouldRepeat(D.parseCommand("npm test", "/w"), { ...learned, signature: { ...learned.signature, fix: "npm test -- $(x)" } }), false);
+	});
+});
+
+describe("the command check's last fixes (final review)", () => {
+	const repair = { detector: "command_repair", literal: "env -u VIRTUAL_ENV uv run pytest" };
+
+	it("treats any relative cd as ambiguous, since CDPATH may resolve it to another checkout", () => {
+		for (const c of ["cd sub && pytest", "cd ./sub && pytest", "cd 'a b' && pytest"]) assert.equal(D.parseCommand(c, "/w"), null, c);
+		assert.equal(D.parseCommand("cd /srv/app && pytest", "/w").dir, "/srv/app");
+	});
+
+	it("reads env -uNAME like env -u NAME, and never refuses on an env or wrapper option it does not know", () => {
+		assert.equal(D.wouldRepeat(D.parseCommand("env -uVIRTUAL_ENV uv run pytest", "/w"), repair), false);
+		assert.equal(D.wouldRepeat(D.parseCommand("env -u VIRTUAL_ENV uv run pytest", "/w"), repair), false);
+		assert.equal(D.wouldRepeat(D.parseCommand("uv run pytest", "/w"), repair), true);
+		for (const c of ["env -i uv run pytest", "env -S 'uv run pytest'", "sudo -E uv run pytest", "env --ignore-environment uv run pytest"]) assert.equal(D.parseCommand(c, "/w"), null, c);
+	});
+});
+

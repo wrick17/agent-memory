@@ -24,8 +24,15 @@ export function learningFor(sql: SqlStorage, subjects: string[]): Learning {
 	const p = sql.exec<{ id: string; name: string }>(`SELECT p.id, p.name FROM edges e JOIN nodes p ON p.id = e.dst
 		WHERE e.src IN (SELECT value FROM json_each(?)) AND e.dst_profile = '' AND e.ended_at IS NULL AND p.kind = 'project' AND p.status = 'active'
 		ORDER BY e.rel = 'part_of' DESC, e.weight DESC, e.id LIMIT 1`, JSON.stringify(subjects)).toArray()[0];
-	const project = p && readableNodeIds(sql, [p.id]).has(p.id) && !archiveNodeIds(sql, [p.id]).length ? p : null;
-	const repo = project?.name.split("/").pop()?.trim() ?? "";
+	let project = p && readableNodeIds(sql, [p.id]).has(p.id) && !archiveNodeIds(sql, [p.id]).length ? p : null;
+	// #178: a prompt correction stores its verified project key; it finds the project node created after it, or names the repo itself.
+	const key = project ? null : sql.exec<{ k: string }>(`SELECT json_extract(attrs, '$.project') AS k FROM nodes WHERE id IN (SELECT value FROM json_each(?))
+		AND kind = 'other' AND other_label = 'capture' AND json_type(attrs, '$.project') = 'text' ORDER BY id LIMIT 1`, JSON.stringify(subjects)).toArray()[0]?.k ?? null;
+	if (key) {
+		const n = sql.exec<{ id: string; name: string }>("SELECT id, name FROM nodes WHERE key = ? COLLATE NOCASE AND kind = 'project' AND status = 'active' ORDER BY key = ? DESC, rowid LIMIT 1", key, key).toArray()[0];
+		project = n && readableNodeIds(sql, [n.id]).has(n.id) && !archiveNodeIds(sql, [n.id]).length ? n : null;
+	}
+	const repo = (project?.name ?? key ?? "").split("/").pop()?.trim() ?? "";
 	const workspace = project ? "" : sql.exec<{ ws: string }>(`SELECT json_extract(attrs, '$.workspace') AS ws FROM nodes WHERE id IN (SELECT value FROM json_each(?))
 		AND kind = 'session' AND json_type(attrs, '$.workspace') = 'text' ORDER BY id LIMIT 1`, JSON.stringify(subjects)).toArray()[0]?.ws ?? "";
 	const name = repo || workspace;

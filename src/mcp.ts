@@ -122,7 +122,7 @@ type GetInput = z.infer<typeof getSchema>;
 type RecallInput = z.infer<typeof recallSchema>;
 /** POST /v1/recall (#9): recall_memories' routing fields plus channels and count_hits. recall_memories' own schema is unchanged. */
 export const recallRequestSchema = z.object({
-	keyword: z.string().min(1).max(4096), repo: repo.optional(), profile: profile.optional(),
+	keyword: z.string().min(1).max(4096), repo: repo.optional(), repo_key: z.string().max(160).optional(), profile: profile.optional(),
 	limit: z.number().int().min(1).max(100).optional(), token_budget: z.number().int().min(64).max(32_000).optional(),
 	channels: z.array(z.enum(["lexical", "vector"])).min(1).max(2).optional(), count_hits: z.boolean().optional(),
 }).strict() satisfies z.ZodType<RecallRequest>;
@@ -163,7 +163,7 @@ export const TOOLS = [
 export const profileStub = (env: Env, ref: ProfileRef) =>
 	env.PROFILE.get(env.PROFILE.idFromName(`${ref.userId}:${ref.profile}:${ref.generation}`)) as unknown as Pick<ProfileStore, "archiveOperation" | "archiveOperationStatus" | "write" | "read" | "ingest" | "linkProjects" | "upload" | "captureState" | "captureSessions" | "importStep" | "maintenance" | "noteRecall" | "decideEvalCandidate" | "readV2" | "queueOwner" | "facts">;
 export const accountStub = (env: Env, userId: string) =>
-	env.ACCOUNT.get(env.ACCOUNT.idFromName(userId)) as unknown as Pick<AccountStore, "context" | "bindRequest" | "releaseRequest" | "recordNodes" | "resolveNode" | "meter" | "admin" | "bindImport" | "reserveImport" | "finishTransferRequest">;
+	env.ACCOUNT.get(env.ACCOUNT.idFromName(userId)) as unknown as Pick<AccountStore, "context" | "bindRequest" | "releaseRequest" | "recordNodes" | "resolveNode" | "meter" | "admin" | "bindImport" | "reserveImport" | "finishTransferRequest" | "bindCorrection">;
 
 const refOf = (c: ToolContext, name: string) => c.account.profiles.find((p) => p.profile === name);
 

@@ -1,10 +1,10 @@
-// `agent-memory doctor` (LO1): the job token file, the read token file when injection is on, the registered hooks and Codex's trust
-// of them, the launchd job, the spool, local capture state and queue age, batch learning, repo-fact warnings and the server's whoami. One line per check, with a fix for each failure. Read only: it never
+// `agent-memory doctor` (LO1): the job token file, the read token file when a hook reads the server, the registered hooks, the
+// learning-hook settings and Codex's trust of the hooks, the launchd job, the spool, local capture state and queue age, batch learning, repo-fact warnings and the server's whoami. One line per check, with a fix for each failure. Read only: it never
 // prints a token, never edits client settings and never loads the job. Session ids it shows stay on this machine.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { captureSummary, clientHome, expandHome, hookEvents, home, httpServer, LIMITS, loadConfig, readJson, readToken } from "./agent-memory.mjs";
+import { captureSummary, clientHome, expandHome, hookEvents, home, httpServer, legacyProfileOk, LIMITS, loadConfig, readJson, readToken, TOOL_CONTEXT_MAX } from "./agent-memory.mjs";
 import { launchdLabel, launchdLoaded, loadCommand, plistPath } from "./launchd.mjs";
 import { factsStatus, loopGuardStatus, spoolStats } from "./status.mjs";
 
@@ -36,8 +36,10 @@ function jobTokenCheck(config) {
 }
 
 function readTokenCheck(config) {
-	// loadConfig turns prompt injection on only when inject.enabled is true and inject.profile is set; repo facts with facts.inject.
-	const uses = [config.inject?.enabled ? `injection reads profile ${config.inject.profile}` : null, config.facts?.inject ? "repo facts are read at session start" : null].filter(Boolean);
+	// Every hook that reads the server: prompt recall, the session-start brief, the repo-fact command check and tool context.
+	const uses = [config.inject?.enabled ? "prompt recall reads the profile the checkout routes to" : null, config.facts?.inject ? "repo facts are read at session start" : null,
+		["deny", "shadow"].includes(config.facts?.block) ? "shell commands are checked against active repo facts" : null,
+		config.tool_context?.enabled ? "edits and commands recall matching memories" : null].filter(Boolean);
 	if (!uses.length) return pass("read_token", "injection is off; no read token needed");
 	const file = expandHome(config.read_token_file), job = expandHome(config.token_file);
 	if (readToken(config)) return pass("read_token", `${file} is private; ${uses.join("; ")}`);
@@ -45,7 +47,7 @@ function readTokenCheck(config) {
 		return failed("read_token", `${file} is the job token file`, "Set read_token_file in config.json to a separate file that holds a read-scoped device token.");
 	}
 	const p = file ? tokenFileProblem(file) ?? "unusable" : "not configured";
-	return failed("read_token", `${file ?? "read_token_file"}: ${p}`, `Write a read-scoped device token to ${file}, then run: chmod 600 ${file}. Or set inject.enabled and facts.inject to false.`);
+	return failed("read_token", `${file ?? "read_token_file"}: ${p}`, `Write a read-scoped device token to ${file}, then run: chmod 600 ${file}. Or turn off inject.enabled, facts.inject, facts.block and tool_context.enabled.`);
 }
 
 /**
@@ -64,7 +66,8 @@ function registered(client, bin) {
 		}
 		return { file, exists: fs.existsSync(dir), found };
 	}
-	const file = path.join(dir, "config.toml"), found = new Set();
+	// Codex loads hooks from both config.toml and hooks.json in $CODEX_HOME and runs every match (learn.chatgpt.com/docs/hooks).
+	const file = path.join(dir, "config.toml"), jsonFile = path.join(dir, "hooks.json"), toml = new Set(), json = new Set();
 	let text = "";
 	try { text = fs.readFileSync(file, "utf8"); } catch { /* none yet */ }
 	let event = null;
@@ -72,24 +75,34 @@ function registered(client, bin) {
 		const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*$/.exec(line);
 		if (header) { event = /^hooks\.([A-Za-z]+)(?:\.hooks)?$/.exec(header[1])?.[1] ?? null; continue; }
 		const cmd = /^\s*command\s*=\s*"((?:\\.|[^"\\])*)"/.exec(line);
-		if (event && cmd && cmd[1].includes(`${bin} hook codex`)) found.add(event);
+		if (event && cmd && cmd[1].includes(`${bin} hook codex`)) toml.add(event);
 	}
-	return { file, exists: fs.existsSync(dir), found };
+	for (const [e, groups] of Object.entries(readJson(jsonFile, null)?.hooks ?? {})) {
+		for (const g of Array.isArray(groups) ? groups : []) {
+			if ((Array.isArray(g?.hooks) ? g.hooks : []).some((h) => typeof h?.command === "string" && h.command.includes(`${bin} hook codex`))) json.add(e);
+		}
+	}
+	return { file, files: [file, jsonFile], exists: fs.existsSync(dir), found: new Set([...toml, ...json]), twice: [...toml].filter((e) => json.has(e)) };
 }
 
 function hooksCheck(config) {
-	const bin = path.join(home(), "bin", "agent-memory"), seen = [], gaps = [];
+	const bin = path.join(home(), "bin", "agent-memory"), seen = [], gaps = [], twice = [];
 	for (const client of ["claude-code", "codex"]) {
 		const r = registered(client, bin);
 		if (!r.exists && !r.found.size) continue;
 		seen.push(client);
 		const missing = hookEvents(config, client).filter((e) => !r.found.has(e));
 		if (missing.length) gaps.push({ client, file: r.file, missing });
+		if (r.twice?.length) twice.push({ client, files: r.files, events: r.twice });
 	}
 	if (!seen.length) return failed("hooks", "no Claude Code or Codex home found", "Run agent-memory install and add the printed hooks to your client settings.");
+	if (twice.length) {
+		return failed("hooks", twice.map((t) => `${t.client} registers ${t.events.join(", ")} in both ${t.files.join(" and ")}, so each runs twice`).join("; "),
+			"Keep the Agent Memory hooks in one of those files and delete them from the other.");
+	}
 	if (gaps.length) {
 		return failed("hooks", gaps.map((g) => `${g.client} is missing ${g.missing.join(", ")}`).join("; "),
-			`Run agent-memory install and add the printed hooks to ${gaps.map((g) => g.file).join(" and ")}.`);
+			`Run agent-memory install and replace the Agent Memory entries in ${gaps.map((g) => g.file).join(" and ")} with the printed hooks.`);
 	}
 	return pass("hooks", seen.map((c) => `${c} registers ${hookEvents(config, c).join(", ")}`).join("; "));
 }
@@ -276,6 +289,35 @@ function batchCheck(config, now) {
 	return pass("batch_learning", `records written within 3 days${unknown.length ? `; no learning clock yet for ${unknown.join(", ")}` : ""}`);
 }
 
+// ---------- learning hooks (#176 to #179) ----------
+
+/**
+ * hook_settings: what prompt recall, the repo-fact command check, prompt corrections and tool context are set to, with a warning for
+ * a value loadConfig ignored (a typo turns a feature off silently) and for inject.profile, which the routed recall no longer reads.
+ * Whether their hooks are registered is the hooks check.
+ */
+function hookSettingsCheck(config) {
+	const raw = readJson(path.join(home(), "config.json"), null) ?? {};
+	const ignored = [
+		raw.inject?.enabled !== undefined && typeof raw.inject.enabled !== "boolean" ? "inject.enabled" : null,
+		raw.facts?.block !== undefined && raw.facts.block !== config.facts.block ? `facts.block (${JSON.stringify(raw.facts.block)}; use "deny", "shadow" or "off")` : null,
+		raw.corrections?.enabled !== undefined && typeof raw.corrections.enabled !== "boolean" ? "corrections.enabled" : null,
+		raw.tool_context?.enabled !== undefined && typeof raw.tool_context.enabled !== "boolean" ? "tool_context.enabled" : null,
+		raw.tool_context?.max_tokens !== undefined && raw.tool_context.max_tokens !== config.tool_context.max_tokens ? `tool_context.max_tokens (an integer 1 to ${TOOL_CONTEXT_MAX})` : null,
+	].filter(Boolean);
+	// A config that names an invalid inject.profile keeps prompt recall off (it was off before #176) until the field is removed.
+	if (raw.inject?.enabled === true && !legacyProfileOk(raw.inject)) {
+		return warned("hook_settings", `prompt recall is off: inject.profile ${JSON.stringify(raw.inject.profile)} is not a valid profile name, and prompt recall no longer reads it`,
+			"Remove inject.profile from config.json: prompt recall routes by the checkout's remote and path, like the brief. Then run agent-memory install.");
+	}
+	const detail = [`prompt recall ${config.inject.enabled ? `on, routed by the checkout, ${config.inject.max_tokens} tokens` : "off"}`,
+		`repo-fact command check ${config.facts.block}`, `prompt corrections ${config.corrections.enabled ? "on" : "off"}`,
+		`tool context ${config.tool_context.enabled ? `on, ${config.tool_context.max_tokens} tokens` : "off"}`].join("; ");
+	if (ignored.length) return warned("hook_settings", `${detail}; config.json values ignored: ${ignored.join(", ")}`, "Fix those values in config.json, then run agent-memory install and replace the Agent Memory hooks with the ones it prints.");
+	if (raw.inject?.profile != null) return warned("hook_settings", `${detail}; inject.profile is set but no longer read`, "Remove inject.profile from config.json: prompt recall routes by the checkout's remote and path, like the brief.");
+	return pass("hook_settings", detail);
+}
+
 // ---------- repo facts (contract section 7) ----------
 
 /** facts_profile_config, facts_pending, facts_inject_latency and facts_v1_pending. They warn; none fails the doctor. */
@@ -324,7 +366,7 @@ async function whoamiCheck(config, server, jobOk) {
 export async function doctorChecks({ config, server, now = Date.now(), platform = process.platform } = {}) {
 	const guard = (id, f) => { try { return f(); } catch { return failed(id, "the check could not run", "Run agent-memory install, then try again."); } };
 	const job = guard("job_token", () => jobTokenCheck(config));
-	return [job, guard("read_token", () => readTokenCheck(config)), guard("hooks", () => hooksCheck(config)), guard("codex_hook_trust", () => codexTrustCheck(config)),
+	return [job, guard("read_token", () => readTokenCheck(config)), guard("hooks", () => hooksCheck(config)), guard("hook_settings", () => hookSettingsCheck(config)), guard("codex_hook_trust", () => codexTrustCheck(config)),
 		guard("launchd", () => launchdCheck(platform)), guard("spool", () => spoolCheck(now)), guard("capture", () => captureCheck(now)), guard("batch_learning", () => batchCheck(config, now)),
 		...await factsChecks(config, now).catch(() => [warned("facts_pending", "the facts checks could not run", "Run agent-memory install, then try again.")]),
 		await whoamiCheck(config, server ?? httpServer(config), job.ok).catch(() => failed("whoami", "the check could not run", "Check config.json."))];

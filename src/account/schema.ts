@@ -66,4 +66,7 @@ export const ACCOUNT_MIGRATIONS: Migration[] = [[
 	"CREATE TABLE client_status (device_id TEXT PRIMARY KEY, reported_at TEXT NOT NULL, body TEXT NOT NULL CHECK (json_valid(body))) WITHOUT ROWID",
 	`CREATE TABLE health (check_id TEXT NOT NULL, subject TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('ok','warn','fail')),
 		detail TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (check_id, subject)) WITHOUT ROWID`,
+], [
+	// v8 (#178): the per-device daily cap on prompt corrections (bindCorrection) counts one device's bindings of a day by op and time.
+	"CREATE INDEX request_index_op_at ON request_index (op, at)",
 ]];

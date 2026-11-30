@@ -65,15 +65,15 @@ export async function brief(request: Request, env: Env, c: AccountContext): Prom
 	if (!p.success) return json({ error: { code: "validation", message: p.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ").slice(0, 500) } }, 400);
 	const { repo, repo_key, cwd, machine } = p.data;
 
-	const route = routeWrite(c.caller, c.rules, c.known, { repo: { remote: repo.remote, ...(repo.path ? { path: repo.path } : {}) } });
+	// Facts need the canonical GitHub key: the client's repo_key, which may differ from an SSH-alias remote only in its host.
+	// A remote with neither still gets the project's memories, without facts. The verified key also routes (#176).
+	const key = factRoute(repo.remote, repo_key);
+	const route = routeWrite(c.caller, c.rules, c.known, { repo: { remote: repo.remote, ...(repo.path ? { path: repo.path } : {}), ...(key.ok ? { key: key.value } : {}) } });
 	if (!route.ok) return failure(route.error);
 	const primary = route.value.profile;
 	const ref = c.profiles.find((x) => x.profile === primary);
 	if (!ref) return json({ error: { code: "profile_wiped", message: `profile '${primary}' is not active` } }, 410);
 	const omitted: string[] = [];
-	// Facts need the canonical GitHub key: the client's repo_key, which may differ from an SSH-alias remote only in its host.
-	// A remote with neither still gets the project's memories, without facts.
-	const key = factRoute(repo.remote, repo_key);
 	if (!key.ok) omitted.push(`facts:${String((key.error.details as { reason?: string } | undefined)?.reason ?? key.error.code)}`);
 	const scopes = projectScopes(key.ok ? key.value : repo.remote);
 	const checkout = [...new Set([scopes[0], repo.path && base(repo.path), cwd && base(cwd)].flatMap((s) => {

@@ -140,20 +140,20 @@ describe("v2 storage compatibility (issue #5)", () => {
 		const c = await contextFor();
 		const kept = await call(c, "save_memory", { name: "V6 account", type: "reference", description: "v6", content: "v6 account body", profile: "personal", request_id: "v6-acct" });
 		await deviceToken("v6-device", ["read"], ["personal"]);
-		await accountSql((sql) => { for (const t of NEW_ACCOUNT) sql.exec(`DROP TABLE ${t}`); relabel(sql, "account_meta", 6); });
+		await accountSql((sql) => { sql.exec("DROP INDEX request_index_op_at"); for (const t of NEW_ACCOUNT) sql.exec(`DROP TABLE ${t}`); relabel(sql, "account_meta", 6); });
 		const a6 = (await exportOf()).account!.id;
 		expect(await value<Manifest>(readManifest(env, "account", a6, OWNER))).toMatchObject({ schema_version: 6 });
 		await runInDurableObject(env.ACCOUNT.get(env.ACCOUNT.idFromName(OWNER)), (_i, st) => {
 			const sql = st.storage.sql, before = dump(sql, "account_meta");
 			migrate(st.storage, "account_meta", ACCOUNT_MIGRATIONS);
-			expect(sql.exec("SELECT value FROM account_meta WHERE key = 'schema_version'").one().value).toBe("7");
+			expect(sql.exec("SELECT value FROM account_meta WHERE key = 'schema_version'").one().value).toBe(String(ACCOUNT_MIGRATIONS.length));
 			expect(dump(sql, "account_meta", NEW_ACCOUNT)).toEqual(before);
 			sql.exec("INSERT INTO eval_runs (id, profile, at, channels, k, cases, recall_all_at_k, any_hit_at_k, mrr, device_id) VALUES ('run-1', 'personal', ?, 'lexical,vector', 10, 20, 0.5, 0.75, 0.6, 'dev')", AT);
 			sql.exec("INSERT INTO client_status (device_id, reported_at, body) VALUES ('dev', ?, '{\"ok\":true}')", AT);
 			sql.exec("INSERT INTO health (check_id, subject, state, detail, at) VALUES ('export_age', 'personal', 'ok', 'fresh', ?)", AT);
 		});
 		const a7 = (await exportOf()).account!.id;
-		expect(await value<Manifest>(readManifest(env, "account", a7, OWNER))).toMatchObject({ schema_version: 7, counts: { eval_runs: 1, client_status: 1, health: 1 } });
+		expect(await value<Manifest>(readManifest(env, "account", a7, OWNER))).toMatchObject({ schema_version: ACCOUNT_MIGRATIONS.length, counts: { eval_runs: 1, client_status: 1, health: 1 } });
 		const counts = () => accountSql((sql) => NEW_ACCOUNT.map((t) => sql.exec(`SELECT count(*) AS n FROM ${t}`).one().n));
 
 		await restoreAccount(a6);
@@ -164,11 +164,11 @@ describe("v2 storage compatibility (issue #5)", () => {
 		expect(await counts()).toEqual([1, 1, 1]);
 
 		const refused: string[] = [];
-		for (const v of [5, 8]) {
+		for (const v of [5, ACCOUNT_MIGRATIONS.length + 1]) {
 			await accountSql((sql) => relabel(sql, "account_meta", v));
 			refused.push((await exportOf()).account!.id);
 		}
-		await accountSql((sql) => relabel(sql, "account_meta", 7));
+		await accountSql((sql) => relabel(sql, "account_meta", ACCOUNT_MIGRATIONS.length));
 		for (const id of refused) expect(await admin({ op: "beginAccountRestore", export: id })).toMatchObject({ ok: false, error: { code: "validation", message: expect.stringContaining("not restorable") } });
 		expect(await value(admin({ op: "restoreStatus" }))).toMatchObject({ recovery: null });
 	});
@@ -177,9 +177,9 @@ describe("v2 storage compatibility (issue #5)", () => {
 		await call(await contextFor(), "save_memory", { name: "Drill v8", type: "reference", description: "d", content: "drill v8 body", profile: "personal" });
 		const a7 = (await exportOf()).account!.id;
 		await tick();
-		await accountSql((sql) => relabel(sql, "account_meta", 8));
+		await accountSql((sql) => relabel(sql, "account_meta", ACCOUNT_MIGRATIONS.length + 1));
 		await exportOf();
-		await accountSql((sql) => relabel(sql, "account_meta", 7));
+		await accountSql((sql) => relabel(sql, "account_meta", ACCOUNT_MIGRATIONS.length));
 		await tick();
 		await profileSql((sql) => relabel(sql, "profile_meta", 8));
 		const p8 = (await exportOf("personal")).personal!.id;

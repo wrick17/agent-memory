@@ -95,7 +95,12 @@ function split(text, sep) {
 
 const words = (seg) => seg.split(/\s+/).filter(Boolean);
 /** The program and at most two following plain lowercase words ("gh auth switch", "npm test"). */
-const headOf = (prog, args) => [prog, ...args.filter((x, k, a) => a.slice(0, k + 1).every((y) => WORD.test(y))).slice(0, 2)].filter(Boolean).join(" ");
+const headOf = (prog, args) => {
+	// Only the first two arguments can be part of the head, so only they are read (linear in a long command).
+	const h = prog ? [prog] : [];
+	for (const x of args.slice(0, 2)) { if (!WORD.test(x)) break; h.push(x); }
+	return h.join(" ");
+};
 
 /**
  * One shell step: { env: { unset: [...], set: [...] }, prog, head, text, args, line }. Inline `env -u V`, `env V=x`, `V=x` count as the
@@ -103,15 +108,26 @@ const headOf = (prog, args) => [prog, ...args.filter((x, k, a) => a.slice(0, k +
  */
 function step(seg, inherited = { unset: [], set: [] }) {
 	const w = words(seg), env = { unset: [...inherited.unset], set: [...inherited.set] };
-	let i = 0;
+	// unknown: an env option this reader does not understand (`-i`, `-S`), or a wrapper option read as the program; the PreToolUse check
+	// then never refuses (parseCommand).
+	let i = 0, unknown = false;
 	for (;;) {
-		if (w[i] === "env") { i++; while (w[i] && (w[i].startsWith("-") || /^[A-Za-z_]\w*=/.test(w[i]))) { if (w[i] === "-u" && VAR.test(w[i + 1] ?? "")) { env.unset.push(w[i + 1]); i += 2; } else { if (!w[i].startsWith("-")) env.set.push(w[i].split("=")[0]); i++; } } continue; }
+		if (w[i] === "env") {
+			i++;
+			while (w[i] && (w[i].startsWith("-") || /^[A-Za-z_]\w*=/.test(w[i]))) {
+				if (w[i] === "-u" && VAR.test(w[i + 1] ?? "")) { env.unset.push(w[i + 1]); i += 2; }
+				else if (/^-u[A-Za-z_]\w*$/.test(w[i])) { env.unset.push(w[i].slice(2)); i++; } // the attached form, `env -uNAME`
+				else { if (w[i].startsWith("-")) unknown = true; else env.set.push(w[i].split("=")[0]); i++; }
+			}
+			continue;
+		}
 		if (/^[A-Za-z_]\w*=/.test(w[i] ?? "")) { env.set.push(w[i].split("=")[0]); i++; continue; }
 		if (["sudo", "command", "exec", "time", "nohup"].includes(w[i])) { i++; continue; }
 		break;
 	}
 	const prog = w[i] ? path.basename(w[i]).toLowerCase() : null, args = w.slice(i + 1);
-	return { env, prog: prog && PROG.test(prog) ? prog : null, head: headOf(prog, args), text: seg, args, line: w.slice(i).join(" ") };
+	if (prog?.startsWith("-")) unknown = true;
+	return { env, prog: prog && PROG.test(prog) ? prog : null, head: headOf(prog, args), text: seg, args, line: w.slice(i).join(" "), unknown };
 }
 
 /** Environment changes a whole step makes for later steps: `unset A B`, `export A=…`. */
@@ -417,6 +433,111 @@ export function matchSignature(digest, signature) {
 		contradict: ok.some((s) => (signature.contradict ?? []).some((x) => lower(s.text).includes(x))),
 		fixed: !!fix && ok.some((s) => lower(s.line) === fix || lower(s.line).startsWith(`${fix} `)),
 	};
+}
+
+/** The longest command the PreToolUse check reads; a longer one is never refused. */
+export const CHECK_MAX = 4000;
+
+/**
+ * Splits one simple command into words, removing plain single and double quotes. Null when a word is ambiguous to read without a
+ * shell: an escape, a `$` or backtick expansion, a glob or redirection character, or an unbalanced quote.
+ */
+function plainWords(seg) {
+	const out = [];
+	let cur = "", q = null, has = false;
+	for (const ch of seg) {
+		if (q) { if (ch === q) q = null; else { if (q === '"' && /[$`\\]/.test(ch)) return null; cur += ch; } continue; }
+		if (ch === "'" || ch === '"') { q = ch; has = true; continue; }
+		if (/\s/.test(ch)) { if (cur || has) out.push(cur); cur = ""; has = false; continue; }
+		if (/[$`\\*?<>(){}!#~]/.test(ch)) return null;
+		cur += ch;
+	}
+	if (q) return null;
+	if (cur || has) out.push(cur);
+	return out;
+}
+
+/** A `cd` target that cannot be read lexically: a parent step (`..`, which depends on symlinks), or empty. */
+const SYMLINKY = /(?:^|\/)\.\.(?:\/|$)/;
+
+/**
+ * A command as the PreToolUse check reads it, parsed once per call from the raw script (no whitespace folding): its first operational
+ * step with quotes removed, and the directory it runs in (base, then each leading `cd <path>` step), or null when either is ambiguous.
+ * Only `&&` may join steps; `||`, pipes, `;`, `&`, newlines, heredocs, substitutions and redirections make the command ambiguous. A
+ * leading `cd` is read only as `cd <one absolute plain path>`: a relative path (CDPATH may resolve it elsewhere), flags (`-P`, `-L`),
+ * `..`, `~`, `-`, a variable or `pushd` make it ambiguous, as does an `env` or wrapper option the reader does not know (`env -uNAME` and
+ * `env -u NAME` are read). An ambiguous command is never refused.
+ * @param {string} command @param {string | null} [base] the directory the call starts in
+ * @returns {{ env: { unset: string[], set: string[] }, prog: string, head: string, args: string[], line: string, bare: boolean, dir: string | null } | null}
+ * bare: the program was named without a path (`pytest`, not `./.venv/bin/pytest`); dir: null when there was no absolute base.
+ */
+export function parseCommand(command, base = null) {
+	if (typeof command !== "string" || !command.trim() || command.length > CHECK_MAX) return null;
+	const body = command.trim().replace(/^rtk(?:[ \t]+proxy)?[ \t]+/, "");
+	if (/[\n\r]|<<|\$\(|`/.test(body)) return null;
+	// Any shell operator outside quotes other than `&&` (a pipe, `||`, `;`, a lone `&`) makes the command compound.
+	const unquoted = body.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "\"\"");
+	if (/[|;]|(?:^|[^&])&(?!&)/.test(unquoted.replace(/&&/g, " "))) return null;
+	let dir = typeof base === "string" && path.isAbsolute(base) ? path.resolve(base) : null;
+	for (const seg of split(body, ["&&"])) {
+		const words = plainWords(seg);
+		if (!words?.length) return null;
+		if (words[0] === "pushd" || words[0] === "popd") return null;
+		if (words[0] === "cd") {
+			// Only an absolute path: a relative one may resolve through CDPATH to another checkout.
+			const to = words[1];
+			if (words.length !== 2 || !to || !path.isAbsolute(to) || SYMLINKY.test(to)) return null;
+			dir = path.resolve(to);
+			continue;
+		}
+		const s = step(words.map((w) => (/\s/.test(w) ? w.replace(/\s+/g, "\u0000") : w)).join(" "));
+		if (!s.prog || s.unknown) return null;
+		const args = s.args.map((w) => w.replace(/\u0000/g, " "));
+		return { env: s.env, prog: s.prog, head: s.head, args, line: [s.prog, ...args].join(" "), bare: !s.line.split(" ")[0].includes("/"), dir };
+	}
+	return null;
+}
+
+/** The program (lowercased basename) and arguments of a command's first operational step, or null (parseCommand). */
+export function firstStep(command) {
+	const s = typeof command === "string" ? parseCommand(command) : command;
+	return s ? { prog: s.prog, args: s.args } : null;
+}
+
+/** Whether a parsed step already runs a learned fact's fix: the same program with every argument of the fix (order aside). */
+function runsFix(s, fix) {
+	const w = plainWords(fix);
+	if (!w?.length) return true; // a fix that cannot be read is treated as already used: never refuse on it
+	const args = s.args.map(lower);
+	return lower(path.basename(w[0])) === s.prog && w.slice(1).every((x) => args.includes(lower(x)));
+}
+
+/**
+ * #177: whether a command about to run has the shape an active fact says fails here, so a PreToolUse hook can refuse it with the
+ * fact's fix. Reads only parseCommand's first step, and only a bare program (a path-qualified executable such as `./.venv/bin/pytest`
+ * is another binary), so a compound, ambiguous or path-qualified command never matches. Only facts that carry a fix: command_repair
+ * (its head without its env change), form_repair (the plain program), arg_repair (its head missing the args it needs, or carrying the
+ * ones it must drop), env_var (its head while the variable is set neither inline nor in env), and a learned signature with a fix (a
+ * step whose head is the signature's head, holding every scope string, that does not already run the fix's program with all its
+ * arguments). unavailable_tool, network and empty_vcs say only what fails, so they never refuse. Never throws.
+ * @param {ReturnType<typeof parseCommand> | string} command a parsed command (parse once per call) or the raw text
+ * @param {{ detector: string, literal: string, signature?: object }} f @param {Record<string, string | undefined>} [env]
+ */
+export function wouldRepeat(command, f, env = {}) {
+	try {
+		const s = typeof command === "string" ? parseCommand(command) : command;
+		if (!s?.bare || typeof f?.literal !== "string") return false;
+		if (f.detector === "command_repair") { const x = step(f.literal); return s.prog === x.prog && s.head === x.head && !hasEnv(s, x); }
+		if (f.detector === "form_repair") { const x = formOf(f.literal); return !!x && s.prog === x[0]; }
+		if (f.detector === "arg_repair") { const a = argOf(f.literal); return !!a && argShape(s, a); }
+		if (f.detector === "env_var") { const [head, v] = f.literal.split(" needs "); return !!v && !env[v] && s.head === head && !s.env.set.includes(v); }
+		if (f.detector === "learned" && validSignature(f.signature) && f.signature.fix) {
+			const sig = f.signature, line = lower(s.line), head = lower(sig.head);
+			if (!(lower(s.head) === head || lower(s.head).startsWith(`${head} `)) || runsFix(s, sig.fix)) return false;
+			return sig.scope.every((x) => line.includes(x));
+		}
+	} catch { /* a command we cannot read never refuses */ }
+	return false;
 }
 
 /**

@@ -3,7 +3,7 @@
 import type { AccountContext, AccountHealth, AccountStore, Principal } from "./account/store";
 import { authenticate } from "./auth";
 import { z } from "zod";
-import { PROFILE_NAME, type FactFlagArgs, type Outcome, type ProfileRef } from "./domain/types";
+import { PROFILE_NAME, type CaptureArgs, type FactFlagArgs, type Outcome, type ProfileRef, type RepoRef } from "./domain/types";
 import { accountStub, profileStub, recall, recallRequestSchema } from "./mcp";
 import { corpusFiles, corpusFilesSql, embeddingsOn, type SearchCounts } from "./profile/store";
 import { corpusOn, corpusStub } from "./corpus-tools";
@@ -12,8 +12,9 @@ import { eventStream, parseCursor, STREAM_MAX_MS } from "./viewer/events";
 import { parseClientStatus, STATUS_MAX_BYTES } from "./client-status";
 import { healthReport } from "./health";
 import { mayUse, routeWrite } from "./routing";
-import { factRoute, REPO_KEY } from "./profile/store";
-import { requestHash } from "./domain/ids";
+import { captureProjectKey, factRoute, REPO_KEY } from "./profile/store";
+import { requestHash, sha256 } from "./domain/ids";
+import { redactText } from "./domain/redact";
 import { parseEvalRun } from "./eval";
 import { brief } from "./brief";
 import { mergeSessions, parseSessionsCursor } from "./sessions";
@@ -46,6 +47,16 @@ export const flagSchema = z.object({ memory_id: z.string().min(1).max(128).optio
 export const factRepoSchema = z.object({ repo: z.object({ remote: z.string().min(1).max(512), path: z.string().min(1).max(1024).optional() }).strict(),
 	repo_key: z.string().max(160).optional(), profile: profileName.optional() });
 
+/** New prompt corrections (#178) one device may save per UTC day, counted at the account by device id; a replay uses none. */
+export const CORRECTIONS_PER_DAY = 100;
+/** POST /v1/corrections (#178): at most 4 redacted prompt corrections of one session, each at most 280 characters (a digest item). */
+const correctionsSchema = z.object({
+	session: z.object({ client: z.enum(["claude-code", "codex"]), id: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/) }).strict(),
+	repo: z.object({ remote: z.string().min(1).max(512), path: z.string().min(1).max(1024).optional() }).strict(),
+	repo_key: z.string().max(160).optional(),
+	corrections: z.array(z.string().trim().min(1).max(280)).min(1).max(4),
+}).strict();
+
 /** The job token: a device holding ingest and maintenance. Its device id comes from the token, never from a body. */
 const isJob = (c: AccountContext) => c.caller.kind === "device" && !!c.caller.deviceId && c.caller.scopes.includes("ingest") && c.caller.scopes.includes("maintenance");
 /** An active profile the caller named and may use; never inferred. */
@@ -53,9 +64,25 @@ const usable = (c: AccountContext, profile: string): ProfileRef | undefined => (
 
 async function boundedJson(request: Request, max: number): Promise<Response | { value: unknown }> {
 	if (!(request.headers.get("content-type") ?? "").includes("application/json")) return invalid("send application/json");
-	const text = await request.text();
-	if (new TextEncoder().encode(text).length > max) return json({ error: { code: "validation", message: `body over ${max} bytes` } }, 413);
-	try { return { value: JSON.parse(text) as unknown }; } catch { return invalid("body is not JSON"); }
+	const tooBig = () => json({ error: { code: "validation", message: `body over ${max} bytes` } }, 413);
+	if (Number(request.headers.get("content-length") ?? 0) > max) return tooBig();
+	// The limit holds while reading: a body that runs past it is cancelled, never buffered whole.
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	if (request.body) {
+		const reader = request.body.getReader();
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			size += value.byteLength;
+			if (size > max) { await reader.cancel().catch(() => undefined); return tooBig(); }
+			chunks.push(value);
+		}
+	}
+	const bytes = new Uint8Array(size);
+	let at = 0;
+	for (const c of chunks) { bytes.set(c, at); at += c.byteLength; }
+	try { return { value: JSON.parse(new TextDecoder().decode(bytes)) as unknown }; } catch { return invalid("body is not JSON"); }
 }
 
 /**
@@ -79,9 +106,55 @@ export async function deviceV2(request: Request, env: Env, url: URL, waitUntil: 
 		if (body instanceof Response) return body;
 		const p = recallRequestSchema.safeParse(body.value);
 		if (!p.success) return invalid(issues(p.error));
-		const { channels, count_hits, ...a } = p.data;
+		const { channels, count_hits, repo_key, ...a } = p.data;
+		// #176: a verified canonical key routes an SSH-alias remote like its GitHub form; a key that does not match the remote is ignored.
+		const key = a.repo?.remote && repo_key !== undefined ? factRoute(a.repo.remote, repo_key) : null;
+		const repo: RepoRef | undefined = a.repo ? { ...a.repo, ...(key?.ok ? { key: key.value } : {}) } : undefined;
 		return reply(await recall({ env, caller: c.caller, account: c, platform: `${c.caller.kind}:${c.caller.deviceName ?? "unknown"}`, ...(waitUntil ? { waitUntil } : {}) },
-			a, { ...(channels ? { channels } : {}), ...(count_hits !== undefined ? { count_hits } : {}) }));
+			{ ...a, ...(repo ? { repo } : {}) }, { ...(channels ? { channels } : {}), ...(count_hits !== undefined ? { count_hits } : {}) }));
+	}
+	// #178 prompt corrections: the job token (ingest scope), routed like capture with the verified key, never to me. Each correction
+	// becomes a capture candidate (kind correction) plus a preference_signal review item, once per session and text (request_id).
+	if (path === "/v1/corrections" && method === "POST") {
+		const c = await deviceCaller(request, env);
+		if (c instanceof Response) return c;
+		if (!c.caller.scopes.includes("ingest") || !c.caller.deviceId) return forbidden("this token cannot upload captures");
+		const body = await boundedJson(request, 8_000);
+		if (body instanceof Response) return body;
+		const p = correctionsSchema.safeParse(body.value);
+		if (!p.success) return invalid(issues(p.error));
+		const { session, repo, repo_key, corrections } = p.data;
+		const key = repo_key !== undefined ? factRoute(repo.remote, repo_key) : null;
+		const route = routeWrite(c.caller, c.rules, c.known, { repo: { ...repo, ...(key?.ok ? { key: key.value } : {}) } });
+		const routed = route.ok && route.value.profile !== "me" ? route.value.profile : null;
+		// The project the corrections belong to: the verified key, else a GitHub remote's own key (capture tagging's form).
+		const project = key?.ok ? captureProjectKey(`github:${key.value.slice("github.com/".length)}`) : (() => { const k = factRoute(repo.remote); return k.ok ? captureProjectKey(`github:${k.value.slice("github.com/".length)}`) : null; })();
+		const account = accountStub(env, c.caller.userId), results: unknown[] = [];
+		let profile: string | null = null;
+		for (const text of corrections) {
+			// Redacted again here: the client redacts before sending, and stored text must never hold a secret either way.
+			const content = redactText(text);
+			const args: CaptureArgs = { content, kind: "correction", name: `prompt correction (${session.client})`, source: { client: session.client, session: sha256(session.id).slice(0, 12) },
+				request_id: `correction:${sha256(`${session.client}\n${session.id}\n${content}`).slice(0, 32)}`, signal: true, ...(project ? { project } : {}) };
+			const payloadHash = requestHash("capture_memory", args as unknown as Record<string, unknown>);
+			// Bound to the profile of its first upload (a resend replays there even after a routing change), and counted per device and day.
+			const bound = await account.bindCorrection({ requestId: args.request_id!, profile: routed, payloadHash, deviceId: c.caller.deviceId, perDay: CORRECTIONS_PER_DAY });
+			if (!bound.ok) return reply(bound);
+			if (!bound.value.profile) return route.ok ? forbidden("captures never go to me") : reply(route);
+			const ref = c.profiles.find((x) => x.profile === bound.value.profile);
+			if (!ref || !mayUse(c.caller, ref.profile)) return ref ? forbidden(`this device may not use profile '${ref.profile}'`) : json({ error: { code: "profile_wiped", message: `profile '${bound.value.profile}' is not active` } }, 410);
+			const r = await profileStub(env, ref).write(ref, { op: "capture", args }, { actor: "agent", deviceId: c.caller.deviceId, platform: `device:${c.caller.deviceName ?? "unknown"}`,
+				routedBy: bound.value.existing ? "request_id" : route.ok ? route.value.routedBy : "request_id", userId: c.caller.userId, payloadHash });
+			if (!r.ok) {
+				if (!bound.value.existing) await account.releaseRequest(args.request_id!, payloadHash);
+				return reply(r);
+			}
+			const { created, ...value } = r.value;
+			if (created.length) await account.recordNodes(ref.profile, created);
+			results.push(value);
+			profile = ref.profile;
+		}
+		return json({ profile, routed_by: route.ok ? route.value.routedBy : "request_id", results });
 	}
 	// B1 session-start brief: the read scope; routed like the fact routes, plus me's preferences and rules (src/brief.ts).
 	if (path === "/v1/brief" && method === "POST") {
@@ -96,16 +169,18 @@ export async function deviceV2(request: Request, env: Env, url: URL, waitUntil: 
 		if (!c.caller.scopes.includes("read")) return forbidden("this token cannot read");
 		const body = await boundedJson(request, 4_000);
 		if (body instanceof Response) return body;
-		const p = factRepoSchema.extend({ mode: z.enum(["inject", "held"]).optional(), machine: z.string().regex(/^[0-9a-f]{32}$/).optional() }).strict().safeParse(body.value);
+		const p = factRepoSchema.extend({ mode: z.enum(["inject", "held", "block"]).optional(), machine: z.string().regex(/^[0-9a-f]{32}$/).optional() }).strict().safeParse(body.value);
 		if (!p.success) return invalid(issues(p.error));
 		const key = factRoute(p.data.repo.remote, p.data.repo_key);
 		if (!key.ok) return reply(key);
-		const route = routeWrite(c.caller, c.rules, c.known, { ...(p.data.profile ? { profile: p.data.profile } : {}), repo: p.data.repo });
+		const route = routeWrite(c.caller, c.rules, c.known, { ...(p.data.profile ? { profile: p.data.profile } : {}), repo: { ...p.data.repo, key: key.value } });
 		if (!route.ok) return reply(route);
 		if (route.value.profile === "me") return forbidden("repo facts never come from me");
 		const ref = c.profiles.find((x) => x.profile === route.value.profile);
 		if (!ref) return json({ error: { code: "profile_wiped", message: `profile '${route.value.profile}' is not active` } }, 410);
-		const r = await profileStub(env, ref).readV2(ref, p.data.mode === "held" ? { kind: "fact_held", repo_key: key.value } : { kind: "fact_inject", repo_key: key.value, device: p.data.machine ?? "" }); // no machine id: no environment lane
+		// mode block (#177): the active facts a PreToolUse hook refuses matching commands with; no machine id: no environment lane.
+		const r = await profileStub(env, ref).readV2(ref, p.data.mode === "held" ? { kind: "fact_held", repo_key: key.value }
+			: p.data.mode === "block" ? { kind: "fact_block", repo_key: key.value, device: p.data.machine ?? "" } : { kind: "fact_inject", repo_key: key.value, device: p.data.machine ?? "" });
 		return r.ok ? json({ profile: ref.profile, routed_by: route.value.routedBy, repo_key: key.value, ...(r.value as object) }) : reply(r);
 	}
 	// #9 accepted candidates for `agent-memory eval export-candidates`: the read scope, an explicit profile the token may use.

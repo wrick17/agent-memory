@@ -29,7 +29,7 @@ const stable = (v) => Array.isArray(v) ? `[${v.map(stable).join(",")}]`
 	: JSON.stringify(v) ?? "null";
 
 /** The shell command line, whitespace folded, when the input is a shell call (`command` or `cmd`); else null. */
-function shellCommand(input) {
+export function shellCommand(input) {
 	const cmd = input && typeof input === "object" && !Array.isArray(input) ? input.command ?? input.cmd : undefined;
 	if (Array.isArray(cmd)) return (cmd.length === 3 && /^-l?c$/.test(cmd[1]) ? String(cmd[2]) : cmd.join(" ")).replace(/\s+/g, " ").trim();
 	return typeof cmd === "string" ? cmd.replace(/\s+/g, " ").trim() : null;

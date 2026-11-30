@@ -39,7 +39,8 @@ export const safeName = (s) => s.replace(/[^A-Za-z0-9._-]/g, "_");
 const REDACTED = "[REDACTED]";
 const PRIVATE_KEY = /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g;
 const AUTH_HEADER = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
-const VENDOR_TOKEN = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|xox[a-z]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|npm_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{30,})\b/g;
+// Vendor tokens, and Agent Memory's own device tokens (am_<tag>_<id>_<secret>, src/account/store.ts).
+const VENDOR_TOKEN = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|xox[a-z]-[A-Za-z0-9-]{8,}|xapp-[A-Za-z0-9-]{8,}|npm_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{30,}|am_[a-z]{2,8}_[A-Za-z0-9]{8,}_[A-Za-z0-9]{8,})\b/g;
 const AWS_KEY = /\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{16}\b/g;
 const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 // A secret's value: quoted, a $(..), ${..} or `..` reference, or one bare word.
@@ -107,6 +108,8 @@ export function hook(client, input, { spawnRun = true } = {}) {
 	if (h?.hook_event_name === "UserPromptSubmit") return;
 	// Tool hooks are the opt-in loop guard (loop-guard.mjs, dispatched by the CLI). They never queue a capture run either.
 	if (LOOP_EVENTS.has(h?.hook_event_name)) return;
+	// PreToolUse is the opt-in repo-fact check and tool context (pre-tool.mjs, dispatched by the CLI). It never queues a capture run.
+	if (h?.hook_event_name === "PreToolUse") return;
 	const session = typeof h?.session_id === "string" ? h.session_id : null;
 	if (!session || !/^[A-Za-z0-9._:-]{1,128}$/.test(session)) return;
 	const name = `${client}-${safeName(session)}.json`;
@@ -344,7 +347,7 @@ export function extract(client, lines, { subagent = false } = {}) {
 
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 // An apply_patch header names one file. Inside a JSON or JS string literal the line ends at an escaped newline or the quote.
-const PATCH_HEADER = /\*\*\* (?:(?:Add|Update|Delete) File|Move to): ([^\n\r"'`\\]+)/g;
+export const PATCH_HEADER = /\*\*\* (?:(?:Add|Update|Delete) File|Move to): ([^\n\r"'`\\]+)/g;
 
 /**
  * The file paths these lines edited, for the local distinct count only: never stored or uploaded. Claude Code: the file_path
@@ -684,6 +687,8 @@ export function httpServer(config) {
 		status: (body) => post("/v1/status", body, { redirect: "error", signal: AbortSignal.timeout(30_000) }),
 		/** POST /v1/eval/runs: one eval run's scores and counts, never prompt or record text. */
 		evalRun: (body) => post("/v1/eval/runs", body, { redirect: "error", signal: AbortSignal.timeout(30_000) }),
+		/** POST /v1/corrections (#178): one session's redacted prompt corrections, saved as capture candidates in the routed profile. */
+		corrections: (body) => post("/v1/corrections", body, { redirect: "error", signal: AbortSignal.timeout(15_000) }),
 		/**
 		 * POST /v1/ingest, facts branch (facts-client.mjs), job token: one saved session report sent as its exact bytes, so a resend
 		 * replays. Throws with status (and error on a 400) like post.
@@ -721,16 +726,28 @@ export function readToken(config = loadConfig()) {
 	} catch { return null; }
 }
 
+/** readToken with asynchronous file reads, for the hooks: a slow filesystem never holds the event loop past a hook's deadline. */
+export async function readTokenAsync(config = loadConfig()) {
+	const file = expandHome(config.read_token_file), job = expandHome(config.token_file);
+	if (!file || (job && path.resolve(file) === path.resolve(job))) return null;
+	try {
+		const st = await fs.promises.lstat(file);
+		if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0) return null;
+		const t = (await fs.promises.readFile(file, "utf8")).trim();
+		return t && !/\s/.test(t) ? t : null;
+	} catch { return null; }
+}
+
 /**
  * The read client for injection and eval, with the read token only: POST /v1/recall and GET /v1/eval/candidates. A missing or
  * refused read token throws read_token_missing; there is no fallback to the job token. Every request names the profile its caller
- * chose (inject.profile, eval --profile). The service validates that target and the token's read scope; the client never picks or
- * infers a profile. Arguments are checked before any request; an HTTP error throws with its status (400, 401, 403 or 503).
+ * chose (eval --profile) or, for the recall hooks, the checkout, which the server routes with the owner's rules. The service validates
+ * that target and the token's read scope; the client never infers a profile. Arguments are checked before any request; an HTTP error throws with its status (400, 401, 403 or 503).
  */
 export function readServer(config = loadConfig()) {
 	const refuse = (code) => { throw Object.assign(new Error(code), { code }); };
 	const send = async (url, { body, timeoutMs = 30_000 } = {}) => {
-		const token = readToken(config);
+		const token = await readTokenAsync(config);
 		if (!token) refuse("read_token_missing");
 		const get = body === undefined;
 		const res = await fetch(url, { method: get ? "GET" : "POST", headers: { authorization: `Bearer ${token}`, ...(get ? {} : { "content-type": "application/json" }) },
@@ -739,8 +756,10 @@ export function readServer(config = loadConfig()) {
 		return res.json();
 	};
 	return {
+		/** POST /v1/recall: the caller names the profile (eval --profile) or the checkout (repo.remote and repo.path, the hooks), never neither. */
 		recall: async (body, { timeoutMs = 30_000 } = {}) => {
-			if (!PROFILE_RE.test(body?.profile ?? "")) refuse("profile_required");
+			const repo = body?.repo;
+			if (!PROFILE_RE.test(body?.profile ?? "") && !(typeof repo?.remote === "string" && repo.remote && typeof repo.path === "string" && repo.path)) refuse("profile_required");
 			return send(new URL("/v1/recall", config.server), { body, timeoutMs });
 		},
 		/**
@@ -1145,24 +1164,35 @@ export const expandHome = (p) => (typeof p !== "string" || !p ? null : p === "~"
 const PROFILE_RE = /^[a-z][a-z0-9-]{0,11}$/;
 
 /**
- * v2 keys, used when config.json leaves them out, so a v1 config keeps working unchanged. Injection is off by default and turns
- * on only when the owner sets both inject.enabled: true and inject.profile; nothing picks a profile for them. The loop guard is
- * off unless loop_guard.enabled is true, and loop_guard.shadow is false unless set to true. Repo-fact injection at SessionStart is off
- * unless facts.inject is true.
+ * v2 keys, used when config.json leaves them out, so a v1 config keeps working unchanged. Every hook feature is off by default:
+ * prompt recall unless inject.enabled is true (it routes by the checkout, #176; inject.profile is no longer read), the loop guard
+ * unless loop_guard.enabled is true (loop_guard.shadow is false unless true), the session-start brief unless facts.inject is true,
+ * the repo-fact command check unless facts.block is "deny" or "shadow" (#177), prompt corrections unless corrections.enabled is
+ * true (#178) and tool context unless tool_context.enabled is true (#179).
  */
-export const configDefaults = () => ({ batch_hour: 4, read_token_file: path.join(home(), "read-token"), inject: { enabled: false, profile: null, max_tokens: 600, timeout_ms: 1500 },
-	loop_guard: { enabled: false, shadow: false }, facts: { inject: false, profile: null, timeout_ms: 1500, synthesis: false, synthesis_rates: null }, capture: { workspaces: {} } });
+export const configDefaults = () => ({ batch_hour: 4, read_token_file: path.join(home(), "read-token"), inject: { enabled: false, max_tokens: 600, timeout_ms: 1500 },
+	loop_guard: { enabled: false, shadow: false }, facts: { inject: false, profile: null, timeout_ms: 1500, synthesis: false, synthesis_rates: null, block: "off" },
+	corrections: { enabled: false }, tool_context: { enabled: false, max_tokens: 200 }, capture: { workspaces: {} } });
+/** facts.block modes (#177): deny refuses a matching command, shadow logs the would-deny and allows it, off skips the check. */
+export const FACTS_BLOCK = ["deny", "shadow", "off"];
+const obj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 const posInt = (v, d, max) => (Number.isInteger(v) && v > 0 && v <= max ? v : d);
+
+/** tool_context.max_tokens may lower the per-call budget, never raise it past 200 (tokens estimated as characters / 4). */
+export const TOOL_CONTEXT_MAX = 200;
+/** Whether a config's inject.profile lets prompt recall turn on: absent, null or a valid profile name (no longer read, #176). */
+export const legacyProfileOk = (i) => i?.profile === undefined || i.profile === null || (typeof i.profile === "string" && PROFILE_RE.test(i.profile));
 
 /** The raw config with the v2 defaults filled in. Every other key is returned as written; invalid v2 values fall back to defaults. */
 export function withDefaults(raw) {
 	const c = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}, d = configDefaults();
-	const i = c.inject && typeof c.inject === "object" && !Array.isArray(c.inject) ? c.inject : {};
-	const profile = typeof i.profile === "string" && PROFILE_RE.test(i.profile) ? i.profile : null;
+	const i = obj(c.inject);
 	return { ...c,
 		batch_hour: Number.isInteger(c.batch_hour) && c.batch_hour >= 0 && c.batch_hour <= 23 ? c.batch_hour : d.batch_hour,
 		read_token_file: typeof c.read_token_file === "string" && c.read_token_file ? c.read_token_file : d.read_token_file,
-		inject: { enabled: i.enabled === true && profile !== null, profile,
+		// #176: recall routes by the checkout, so inject.profile is no longer read. A config that still names an invalid profile stayed off
+		// before and stays off until the owner removes the field (doctor says so); a valid one, or none, turns on with inject.enabled.
+		inject: { enabled: i.enabled === true && legacyProfileOk(i),
 			max_tokens: posInt(i.max_tokens, d.inject.max_tokens, 4000), timeout_ms: posInt(i.timeout_ms, d.inject.timeout_ms, 10_000) },
 		loop_guard: { enabled: c.loop_guard?.enabled === true, shadow: c.loop_guard?.shadow === true },
 		// Repo facts: injection off by default; profile is an optional explicit route (never `me`), else the server routes by the remote.
@@ -1171,7 +1201,10 @@ export function withDefaults(raw) {
 			// Synthesis is off unless facts.synthesis is true; synthesis_rates (USD per million input, cached input and output tokens) only prices the cost log.
 			synthesis: c.facts?.synthesis === true,
 			synthesis_rates: ["input", "cached_input", "output"].every((k) => typeof c.facts?.synthesis_rates?.[k] === "number" && c.facts.synthesis_rates[k] >= 0)
-				? { input: c.facts.synthesis_rates.input, cached_input: c.facts.synthesis_rates.cached_input, output: c.facts.synthesis_rates.output } : null },
+				? { input: c.facts.synthesis_rates.input, cached_input: c.facts.synthesis_rates.cached_input, output: c.facts.synthesis_rates.output } : null,
+			block: FACTS_BLOCK.includes(c.facts?.block) ? c.facts.block : d.facts.block },
+		corrections: { enabled: obj(c.corrections).enabled === true },
+		tool_context: { enabled: obj(c.tool_context).enabled === true, max_tokens: posInt(obj(c.tool_context).max_tokens, d.tool_context.max_tokens, TOOL_CONTEXT_MAX) },
 		// Project tagging: capture.workspaces names the folders that group repos ({"work": "~/Projects/work"}); an invalid entry is dropped.
 		capture: { workspaces: Object.fromEntries(Object.entries(c.capture?.workspaces && typeof c.capture.workspaces === "object" ? c.capture.workspaces : {})
 			.filter(([name, root]) => WORKSPACE_RE.test(name) && typeof root === "string" && /^(?:~\/|\/)/.test(root))
@@ -1181,6 +1214,11 @@ export function withDefaults(raw) {
 export function loadConfig() {
 	return withDefaults(readJson(path.join(home(), "config.json"), {}));
 }
+/** loadConfig for the hooks: the read is asynchronous, so a slow filesystem never holds the event loop past a hook's deadline. */
+export const loadConfigAsync = () => fs.promises.readFile(path.join(home(), "config.json"), "utf8").then(JSON.parse).catch(() => ({})).then(withDefaults);
+
+/** Starts this CLI detached in the background with these arguments (a run, or a corrections upload); returns at once. */
+export const spawnDetached = (args) => spawn(process.execPath, [fileURLToPath(import.meta.url), ...args], { detached: true, stdio: "ignore", env: process.env }).unref();
 
 const claimDir = () => path.join(home(), "claimed");
 const genOf = (t) => t.gen ?? String(t.at);
@@ -1274,6 +1312,8 @@ async function drain({ server, runner, clock, sleep, debounceMs, trigger }, resu
 	};
 	try {
 		await replaySpool(server);
+		// #178: prompt corrections a hook queued but no drainer sent (a crash, an outage, a busy day cap) go with every run, scheduled ones too.
+		if (typeof server.corrections === "function") try { await (await import("./corrections.mjs")).sendPending({ config, server }); } catch { /* the next run tries again */ }
 		fs.mkdirSync(claimDir(), { recursive: true, mode: 0o700 });
 		// Claims left by a worker that died mid-session go back to the queue.
 		for (const f of fs.readdirSync(claimDir())) unclaim(path.join(claimDir(), f), path.join(qdir, f));
@@ -1355,13 +1395,20 @@ async function sendStatus(config, server, now) {
 const LOOP_EVENTS = new Set(["PostToolUse", "PostToolUseFailure"]);
 const loopEventsOf = (client) => (client === "codex" ? ["PostToolUse"] : ["PostToolUse", "PostToolUseFailure"]);
 
+/** PreToolUse runs for the repo-fact command check (facts.block deny or shadow, #177) or tool context (#179). */
+const preToolOn = (config) => ["deny", "shadow"].includes(config.facts?.block) || config.tool_context?.enabled === true;
+/** Claude Code's PreToolUse matcher: shell and file edits only, so no other tool call starts the hook. Codex gets no matcher. */
+const PRE_TOOL_MATCHER = "Bash|Edit|MultiEdit|Write";
+
 /**
- * The hook events install registers for a client: UserPromptSubmit only when injection is on, the tool-result events only when
- * the loop guard is on. Without a client, every event either client registers. status.mjs reports this list and doctor.mjs
- * checks each client's settings against its own.
+ * The hook events install registers for a client: UserPromptSubmit only when prompt recall or corrections are on, PreToolUse only
+ * when the repo-fact check or tool context is on, the tool-result events only when the loop guard is on. SessionStart, always
+ * registered, also serves the brief and the corrections re-added after compaction. Without a client, every event either client
+ * registers. status.mjs reports this list and doctor.mjs checks each client's settings against its own.
  * @param {object} [config] @param {"claude-code" | "codex"} [client]
  */
-export const hookEvents = (config = loadConfig(), client) => [...new Set(["Stop", "SessionEnd", "SessionStart", "PreCompact", ...(config.inject?.enabled === true ? ["UserPromptSubmit"] : []),
+export const hookEvents = (config = loadConfig(), client) => [...new Set(["Stop", "SessionEnd", "SessionStart", "PreCompact",
+	...(config.inject?.enabled === true || config.corrections?.enabled === true ? ["UserPromptSubmit"] : []), ...(preToolOn(config) ? ["PreToolUse"] : []),
 	...(config.loop_guard?.enabled === true ? (client ? loopEventsOf(client) : ["claude-code", "codex"].flatMap(loopEventsOf)) : [])])];
 
 /**
@@ -1478,7 +1525,9 @@ async function runLocked({ server, runner, clock, sleep, debounceMs, trigger, re
 				const synth = await import("./facts-synth.mjs").then((m) => m.synthDue(config, clock()), () => false);
 				// A fact report saved but not yet accepted is retried by any run, whatever the synthesis switch says.
 				const reports = await import("./facts-client.mjs").then((m) => m.hasPending(), () => false);
-				if (!starts(qdir).length && !queued(qdir).length && !retained && !spooled && !config.batch_profiles?.length && !synth && !reports) {
+				// #178: prompt corrections a hook queued and no drainer sent.
+				const corrections = fs.existsSync(path.join(home(), "corrections", "pending")) && fs.readdirSync(path.join(home(), "corrections", "pending")).some((f) => f.endsWith(".json"));
+				if (!starts(qdir).length && !queued(qdir).length && !retained && !spooled && !config.batch_profiles?.length && !synth && !reports && !corrections) {
 					idle = { status: "idle", trigger, results: { status: await sendStatus(config, server, clock()) } };
 				}
 			}
@@ -2039,7 +2088,7 @@ const EVAL_LOCAL = ["eval.mjs", "eval-score.mjs"];
 const FACTS_LOCAL = ["facts.mjs", "facts-detect.mjs", "facts-client.mjs", "facts-inject.mjs", "facts-synth.mjs"];
 // Every v2 module copied beside the CLI, with inject.mjs for UserPromptSubmit and loop-guard.mjs for the tool-result hooks. They
 // import only ./agent-memory.mjs and each other.
-export const V2_LOCAL = [...LO_LOCAL, "inject.mjs", "loop-guard.mjs", ...FACTS_LOCAL, ...EVAL_LOCAL];
+export const V2_LOCAL = [...LO_LOCAL, "inject.mjs", "loop-guard.mjs", "pre-tool.mjs", "corrections.mjs", ...FACTS_LOCAL, ...EVAL_LOCAL];
 
 export function install({ server = "https://memory.wrick17.com", platform = process.platform } = {}) {
 	const bin = path.join(home(), "bin", "agent-memory");
@@ -2080,17 +2129,17 @@ export function install({ server = "https://memory.wrick17.com", platform = proc
 	// the injection timeout; Codex always runs SessionEnd synchronously, so it gets a short timeout. The tool-result hooks run
 	// after every tool call and exit by themselves well inside LOOP_TIMEOUT_S.
 	const promptTimeout = Math.ceil(config.inject.timeout_ms / 1000) + 1;
-	// With repo-fact injection on, SessionStart waits for its output, bounded by the facts timeout.
-	const startTimeout = config.facts.inject ? Math.ceil(config.facts.timeout_ms / 1000) + 1 : null;
+	// With the brief or corrections on, SessionStart waits for its output, bounded by the facts timeout (corrections use the same).
+	const startTimeout = config.facts.inject || config.corrections.enabled ? Math.ceil(Math.max(config.facts.timeout_ms, CORRECTIONS_MS) / 1000) + 1 : null;
 	const claudeExtra = (e) => (e === "Stop" || e === "PreCompact" ? { async: true } : e === "UserPromptSubmit" ? { timeout: promptTimeout } : LOOP_EVENTS.has(e) ? { timeout: LOOP_TIMEOUT_S }
-		: e === "SessionStart" && startTimeout ? { timeout: startTimeout } : {});
+		: e === "PreToolUse" ? { timeout: PRE_TOOL_TIMEOUT_S } : e === "SessionStart" && startTimeout ? { timeout: startTimeout } : {});
 	const codexExtra = (e) => (e === "Stop" || e === "PreCompact" ? "\nasync = true" : e === "SessionEnd" ? "\ntimeout = 3" : e === "UserPromptSubmit" ? `\ntimeout = ${promptTimeout}`
-		: LOOP_EVENTS.has(e) ? `\ntimeout = ${LOOP_TIMEOUT_S}` : e === "SessionStart" && startTimeout ? `\ntimeout = ${startTimeout}` : "");
+		: LOOP_EVENTS.has(e) ? `\ntimeout = ${LOOP_TIMEOUT_S}` : e === "PreToolUse" ? `\ntimeout = ${PRE_TOOL_TIMEOUT_S}` : e === "SessionStart" && startTimeout ? `\ntimeout = ${startTimeout}` : "");
 	const claudeEvents = hookEvents(config, "claude-code"), codexEvents = hookEvents(config, "codex");
 	// An absolute Node: clients launched from the GUI have no fnm on PATH. Doctor matches "<bin> hook <client>", so bin stays unquoted.
 	const command = (client) => `${node} ${bin} hook ${client}`;
 	return { bin, node, config: cfg, launchd, hooks: events,
-		claude: { hooks: Object.fromEntries(claudeEvents.map((e) => [e, [{ hooks: [{ type: "command", command: command("claude-code"), ...claudeExtra(e) }] }]])) },
+		claude: { hooks: Object.fromEntries(claudeEvents.map((e) => [e, [{ ...(e === "PreToolUse" ? { matcher: PRE_TOOL_MATCHER } : {}), hooks: [{ type: "command", command: command("claude-code"), ...claudeExtra(e) }] }]])) },
 		codex: codexEvents.map((e) => `[[hooks.${e}]]\n[[hooks.${e}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command("codex"))}${codexExtra(e)}`).join("\n\n") };
 }
 
@@ -2102,35 +2151,78 @@ export const USAGE = "usage: agent-memory hook <claude-code|codex> | run [--sche
 /** v2 commands: each module's main(argv, prog) resolves to the exit code. replay keeps its own branch below. */
 const COMMANDS = { eval: "./eval.mjs", backfill: "./backfill.mjs", doctor: "./doctor.mjs", "link-projects": "./link-projects.mjs" };
 
+/** Prints a hook's output, if any, then waits for wait (background writes; the hard exit time still applies) and exits 0. */
+const finish = (out, wait = null) => {
+	const done = () => Promise.resolve(wait).finally(() => process.exit(0));
+	if (typeof out === "string" && out) process.stdout.write(out, done); else done();
+};
+
 /**
- * UserPromptSubmit: the only hook that may wait on the network. Off unless inject.enabled; prints at most the client's
- * context output, and on any failure, a missing read token or the timeout prints nothing and exits 0.
+ * Several hook outputs for one event as one reply: their additionalContext joined by a blank line, and every other
+ * hookSpecificOutput field of the first output that has it. Null when none has any.
  */
-function promptHook(client, input) {
-	const config = loadConfig();
-	if (!config.inject.enabled) process.exit(0);
-	setTimeout(() => process.exit(0), config.inject.timeout_ms + 250);
-	import("./inject.mjs").then((m) => m.inject(client, input, { config })).then((out) => {
-		if (typeof out === "string" && out) process.stdout.write(out, () => process.exit(0));
-		else process.exit(0);
-	}, () => process.exit(0));
+export function mergeOutputs(event, outs) {
+	const parts = outs.flatMap((o) => { try { const h = typeof o === "string" && o ? JSON.parse(o)?.hookSpecificOutput : null; return h && typeof h === "object" ? [h] : []; } catch { return []; } });
+	if (!parts.length) return null;
+	const context = parts.map((h) => h.additionalContext).filter((t) => typeof t === "string" && t).join("\n\n");
+	const merged = Object.assign({}, ...parts.slice().reverse(), { hookEventName: event });
+	delete merged.additionalContext;
+	if (context) merged.additionalContext = context;
+	return Object.keys(merged).length > 1 ? JSON.stringify({ hookSpecificOutput: merged }) : null;
+}
+
+/** When this hook process started (epoch ms). Every hook deadline counts from here, so Node start-up and loading the config spend from it. */
+const processStart = () => Math.floor(performance.timeOrigin);
+let exitTimer;
+/** Exits 0 at start + ms, whatever is still running; a later call moves that time. onExit runs first (a timeout log). */
+const exitAt = (start, ms, onExit = () => {}) => {
+	clearTimeout(exitTimer);
+	exitTimer = setTimeout(() => { try { onExit(); } catch { /* never block the client */ } process.exit(0); }, Math.max(0, start + ms - Date.now()));
+};
+/** The budget a hook gets before its config is read: the default 1.5 s of every hook, plus the exit margin. */
+const HOOK_MS = 1500, EXIT_MARGIN_MS = 250;
+/** The largest hook input read (1 MB); a client's hook JSON is far smaller. */
+const STDIN_MAX = 1_048_576;
+
+/**
+ * UserPromptSubmit: prompt recall (inject.mjs, inject.enabled) and prompt corrections (corrections.mjs, corrections.enabled) run side
+ * by side within inject.timeout_ms of the process start. Prints at most recall's context; on any failure, a missing read token or the
+ * timeout prints nothing and exits 0, so the prompt always goes through. Corrections never wait on the network here.
+ */
+async function promptHook(client, input) {
+	const start = processStart();
+	exitAt(start, HOOK_MS + EXIT_MARGIN_MS);
+	const config = await loadConfigAsync();
+	if (!config.inject.enabled && !config.corrections.enabled) process.exit(0);
+	exitAt(start, Math.max(config.inject.enabled ? config.inject.timeout_ms : 0, CORRECTIONS_MS) + EXIT_MARGIN_MS);
+	const [out] = await Promise.all([
+		config.inject.enabled ? import("./inject.mjs").then((m) => m.inject(client, input, { config, start })).catch(() => null) : null,
+		config.corrections.enabled ? import("./corrections.mjs").then((m) => m.saveCorrections(client, input, { config, start })).catch(() => null) : null,
+	]);
+	finish(out);
 }
 
 /**
- * SessionStart: the existing sweep request first (hook(), no network), then, only with facts.inject, the repo facts for this checkout
- * (facts-inject.mjs), bounded by facts.timeout_ms. Any failure, a missing read token or the deadline prints nothing and exits 0.
+ * SessionStart: the existing sweep request first (hook(), no network), then the brief (facts-inject.mjs, facts.inject) and, after
+ * compaction, the session's saved corrections (corrections.mjs, corrections.enabled), bounded by facts.timeout_ms from the process
+ * start. Any failure, a missing read token or the deadline prints nothing and exits 0.
  */
-function startHook(client, input) {
-	try { hook(client, input); } catch { /* never block the client */ }
-	const config = loadConfig();
-	if (!config.facts.inject) process.exit(0);
+async function startHook(client, input) {
+	const start = processStart();
 	// facts-inject.mjs logs each run's latency and outcome; a run cut off by this hard deadline cannot, so it is logged here as a timeout.
-	const started = Date.now();
-	setTimeout(() => { logInjectOutcome(Date.now() - started, "timeout"); process.exit(0); }, config.facts.timeout_ms + 250);
-	import("./facts-inject.mjs").then((m) => m.injectFacts(client, input, { config })).then((out) => {
-		if (typeof out === "string" && out) process.stdout.write(out, () => process.exit(0));
-		else process.exit(0);
-	}, () => process.exit(0));
+	let briefing = false;
+	const timedOut = () => { if (briefing) logInjectOutcome(Date.now() - start, "timeout"); };
+	exitAt(start, HOOK_MS + EXIT_MARGIN_MS, timedOut);
+	try { hook(client, input); } catch { /* never block the client */ }
+	const config = await loadConfigAsync();
+	if (!config.facts.inject && !config.corrections.enabled) process.exit(0);
+	briefing = config.facts.inject;
+	exitAt(start, Math.max(config.facts.inject ? config.facts.timeout_ms : 0, CORRECTIONS_MS) + EXIT_MARGIN_MS, timedOut);
+	const [brief, corrections] = await Promise.all([
+		config.facts.inject ? import("./facts-inject.mjs").then((m) => m.injectFacts(client, input, { config, start })).catch(() => null) : null,
+		config.corrections.enabled ? import("./corrections.mjs").then((m) => m.correctionsContext(client, input, { config, start })).catch(() => null) : null,
+	]);
+	finish(mergeOutputs("SessionStart", [brief, corrections && JSON.stringify({ hookSpecificOutput: { additionalContext: corrections } })]));
 }
 
 /**
@@ -2147,6 +2239,22 @@ function logInjectOutcome(ms, outcome) {
 
 /** The client's hook timeout for the tool-result hooks, in seconds; the hook gives up and prints nothing after LOOP_DEADLINE_MS. */
 const LOOP_TIMEOUT_S = 5, LOOP_DEADLINE_MS = 2000;
+// PreToolUse gives up after pre-tool.mjs's PRE_TOOL.timeout_ms (1.5 s); the process exits by PRE_TOOL_MS and the client waits PRE_TOOL_TIMEOUT_S.
+// Corrections share prompt recall's 1.5 s (corrections.mjs CORRECTIONS.timeout_ms). Kept here so the CLI loads neither module to read them.
+const PRE_TOOL_MS = 1750, PRE_TOOL_TIMEOUT_S = 3, CORRECTIONS_MS = 1500;
+
+/**
+ * PreToolUse: the repo-fact command check (facts.block) and tool context (tool_context.enabled), pre-tool.mjs. Off unless one is on.
+ * Prints at most one reply; on any failure, a missing read token or the deadline prints nothing and exits 0, so the call goes ahead.
+ */
+async function preToolHook(client, input) {
+	const start = processStart();
+	exitAt(start, PRE_TOOL_MS);
+	const config = await loadConfigAsync();
+	if (!preToolOn(config)) process.exit(0);
+	const m = await import("./pre-tool.mjs");
+	finish(await m.preToolUse(client, input, { config, start }).catch(() => null), m.settled());
+}
 
 /**
  * PostToolUse and PostToolUseFailure: the loop guard. Off unless loop_guard.enabled. No network; prints at most one fixed note
@@ -2154,7 +2262,8 @@ const LOOP_TIMEOUT_S = 5, LOOP_DEADLINE_MS = 2000;
  */
 function loopHook(client, input) {
 	if (!loadConfig().loop_guard.enabled) process.exit(0);
-	setTimeout(() => process.exit(0), LOOP_DEADLINE_MS);
+	// Replaces the CLI's early hook deadline with the loop guard's own, as before.
+	exitAt(Date.now(), LOOP_DEADLINE_MS);
 	import("./loop-guard.mjs").then((m) => m.loopHook(client, input, { deadline: Date.now() + LOOP_DEADLINE_MS - 500 })).then((out) => {
 		if (typeof out === "string" && out) process.stdout.write(out, () => process.exit(0));
 		else process.exit(0);
@@ -2164,18 +2273,24 @@ function loopHook(client, input) {
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
 	const [cmd, arg] = process.argv.slice(2);
 	if (cmd === "hook") {
+		// Fail-open from the first moment: the deadline is armed before stdin is read, and input over STDIN_MAX exits 0 with no output.
+		exitAt(processStart(), HOOK_MS + EXIT_MARGIN_MS);
 		let input = "";
-		process.stdin.on("data", (d) => { input += d; }).on("end", () => {
+		process.stdin.on("data", (d) => { input += d; if (input.length > STDIN_MAX) process.exit(0); }).on("end", () => {
 			let event = null;
 			try { event = JSON.parse(input)?.hook_event_name ?? null; } catch { /* hook() ignores bad input */ }
-			if (event === "UserPromptSubmit" && CLIENTS.has(arg)) { try { promptHook(arg, input); } catch { process.exit(0); } return; }
+			if (event === "UserPromptSubmit" && CLIENTS.has(arg)) { promptHook(arg, input).catch(() => process.exit(0)); return; }
 			if (LOOP_EVENTS.has(event) && CLIENTS.has(arg)) { try { loopHook(arg, input); } catch { process.exit(0); } return; }
-			if (event === "SessionStart" && CLIENTS.has(arg)) { try { startHook(arg, input); } catch { process.exit(0); } return; }
+			if (event === "PreToolUse" && CLIENTS.has(arg)) { preToolHook(arg, input).catch(() => process.exit(0)); return; }
+			if (event === "SessionStart" && CLIENTS.has(arg)) { startHook(arg, input).catch(() => process.exit(0)); return; }
 			try { hook(arg, input); } catch { /* never block the client */ }
 			process.exit(0);
 		});
 	} else if (cmd === "run" && process.argv.includes("--retry-refused")) {
 		import("./backfill.mjs").then((m) => m.retryMain(process.argv.slice(3))).then((code) => process.exit(code), (e) => { process.stderr.write(`${e.message}\n`); process.exit(1); });
+	} else if (cmd === "send-corrections") {
+		// #178: the detached upload a prompt hook starts; the job token stays in this process and is never logged.
+		import("./corrections.mjs").then((m) => m.sendPending({ config: loadConfig() })).then(() => process.exit(0), () => process.exit(0));
 	} else if (cmd === "run") {
 		const trigger = process.argv.slice(3).includes("--scheduled") ? "scheduled" : "hook";
 		run({ trigger }).then((r) => { writePrivate(path.join(home(), "last-run.json"), JSON.stringify({ at: new Date().toISOString(), status: r.status, runtime: r.runtime ?? null, ...(trigger === "scheduled" ? { trigger } : {}) })); }, () => process.exit(1));

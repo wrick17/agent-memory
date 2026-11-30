@@ -28,7 +28,7 @@ export interface RecallOptions { channels?: RecallChannel[]; count_hits?: boolea
  * The reply is recall_memories' data, unchanged.
  */
 export interface RecallRequest {
-	keyword: string; repo?: RepoRef; profile?: string; limit?: number; token_budget?: number;
+	keyword: string; repo?: RepoRef; repo_key?: string; profile?: string; limit?: number; token_budget?: number;
 	channels?: RecallChannel[]; count_hits?: boolean;
 }
 /** Per-node recall strength from recall_daily: hits in the last 90 UTC days. strength is min(hits_90d, 10). */

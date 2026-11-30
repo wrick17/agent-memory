@@ -746,6 +746,19 @@ export function heldFacts(sql: SqlStorage, repoKey: string) {
 	});
 }
 
+/**
+ * mode block (#177): this repo's facts whose lane is active, the shared lane for a repo-class fact and this device's for an
+ * environment-class one, at most L.held, by fact key. The client refuses a shell command that matches one; no user tier.
+ */
+export function blockFacts(sql: SqlStorage, repoKey: string, device: string) {
+	return sql.exec<NodeRow>(`${NODE_COLS} AND norm_name > ? AND norm_name < ? AND status = 'active' ORDER BY norm_name`, ...range(repoKey)).toArray().flatMap((n) => {
+		const rec = recordOf(n), k = laneKeyOf(rec, device || null);
+		if (rec.repo_key !== repoKey || k === null || rec.lanes[k]?.state !== "active") return [];
+		return [{ fact_key: rec.fact_key, detector: rec.detector, class: rec.class, literal: rec.literal, ...(rec.signature ? { signature: rec.signature } : {}),
+			statement: factStatement(rec.detector, rec.literal, rec.signature) }];
+	}).slice(0, L.held);
+}
+
 const nodeState = (n: NodeRow, rec: FactRecord): FactLaneState | "dormant" => terminal(n) ? "retired" : dormantRec(rec) ? "dormant"
 	: Object.values(rec.lanes).some((l) => l.state === "active") ? "active" : Object.values(rec.lanes).some((l) => l.state === "candidate") || !Object.keys(rec.lanes).length ? "candidate" : "retired";
 

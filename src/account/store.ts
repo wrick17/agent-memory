@@ -441,6 +441,31 @@ export class AccountStore extends DurableObject<Env> {
 		return ok({ profile: r.profile, existing: false, ...(transfer ? { transfer } : {}) });
 	}
 
+	/**
+	 * #178: binds a prompt correction's request id to the profile of its first upload, so a resend after a lost response replays there
+	 * even when routing changed since; profile null only looks up. A new binding counts against the device's daily quota (perDay new
+	 * corrections per UTC day, counted from its bindings); a replay uses none. The same id from another device or with other arguments
+	 * is refused.
+	 */
+	async bindCorrection(r: { requestId: string; profile: string | null; payloadHash: string; deviceId: string; perDay: number }): Promise<Outcome<{ profile: string | null; existing: boolean }>> {
+		const op = `prompt_correction:${r.deviceId}`;
+		const row = this.sql.exec<{ profile: string; op: string; payload_hash: string }>("SELECT profile, op, payload_hash FROM request_index WHERE request_id = ?", r.requestId).toArray()[0];
+		if (row) {
+			// An account restore rebuilds the binding from the profile's requests as capture_memory (boundOp), without the device: the same
+			// request id and payload is still this correction's replay.
+			const same = (row.op === op || row.op === "capture_memory") && row.payload_hash === r.payloadHash;
+			if (!same) return fail("idempotency_mismatch", `request_id '${r.requestId}' was already used with different arguments`, { request_id: r.requestId });
+			if (!this.activeProfile(row.profile)) return fail("profile_wiped", "the bound profile is closed");
+			return ok({ profile: row.profile, existing: true });
+		}
+		if (!r.profile) return ok({ profile: null, existing: false });
+		if (!this.activeProfile(r.profile)) return fail("profile_wiped", "the target profile is closed");
+		const today = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM request_index WHERE op = ? AND at >= ?", op, `${now().slice(0, 10)}T00:00:00.000Z`).one().n;
+		if (today >= r.perDay) return fail("busy", `this device saved ${r.perDay} prompt corrections today; send the rest tomorrow`, { reason: "correction_cap" });
+		this.write((seq) => this.sql.exec("INSERT INTO request_index (request_id, profile, op, payload_hash, at, seq) VALUES (?, ?, ?, ?, ?, ?)", r.requestId, r.profile, op, r.payloadHash, now(), seq));
+		return ok({ profile: r.profile, existing: false });
+	}
+
 	/** Persist the public transfer result once; retries keep the original result bytes and transfer identity. */
 	async finishTransferRequest(requestId: string, payloadHash: string, result: Record<string, unknown>): Promise<Outcome<Record<string, unknown>>> {
 		const bound = await this.bindRequest({ requestId, profile: null, op: "save_memory", payloadHash });
