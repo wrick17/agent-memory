@@ -5,6 +5,8 @@ import fs from "node:fs";
 import { describe, it } from "node:test";
 
 const D = await import("./facts-detect.mjs");
+// The inherited environment of a session with a virtualenv active: plain `uv run pytest` lacks the `env -u VIRTUAL_ENV` repair.
+const venv = { VIRTUAL_ENV: "/w/.venv" };
 const { detect, outcomes, commandCounts, matchSignature, headLabel, factKey, FACT_LITERAL } = D;
 
 let n = 0;
@@ -218,8 +220,8 @@ describe("the PreToolUse command check (#177, wouldRepeat)", () => {
 
 	it("refuses only a plain single command, or the first step of an && chain, that has the failing shape", () => {
 		for (const c of ["pytest -q", "cd /srv/app && pytest", "FOO=1 pytest", "'pytest' -q"]) assert.equal(D.wouldRepeat(c, learned), true, c);
-		assert.equal(D.wouldRepeat("uv run pytest -q", repair), true);
-		assert.equal(D.wouldRepeat(D.parseCommand("cd /w/a && uv run pytest && ls", "/w"), repair), true);
+		assert.equal(D.wouldRepeat("uv run pytest -q", repair, venv), true);
+		assert.equal(D.wouldRepeat(D.parseCommand("cd /w/a && uv run pytest && ls", "/w"), repair, venv), true);
 	});
 
 	it("never refuses the fix, a quoted fix, the program inside another command's arguments, or a compound or ambiguous command", () => {
@@ -233,7 +235,7 @@ describe("the PreToolUse command check (#177, wouldRepeat)", () => {
 	it("parses once, bounds the input and reads only the first two arguments for the head", () => {
 		const parsed = D.parseCommand(`uv run pytest ${"arg ".repeat(900)}`);
 		assert.equal(parsed.head, "uv run pytest");
-		assert.equal(D.wouldRepeat(parsed, repair), true);
+		assert.equal(D.wouldRepeat(parsed, repair, venv), true);
 		assert.equal(D.parseCommand(`pytest ${"a".repeat(D.CHECK_MAX)}`), null);
 		const at = Date.now();
 		D.parseCommand(`git ${"x ".repeat(1900)}`);
@@ -280,8 +282,25 @@ describe("the command check's last fixes (final review)", () => {
 	it("reads env -uNAME like env -u NAME, and never refuses on an env or wrapper option it does not know", () => {
 		assert.equal(D.wouldRepeat(D.parseCommand("env -uVIRTUAL_ENV uv run pytest", "/w"), repair), false);
 		assert.equal(D.wouldRepeat(D.parseCommand("env -u VIRTUAL_ENV uv run pytest", "/w"), repair), false);
-		assert.equal(D.wouldRepeat(D.parseCommand("uv run pytest", "/w"), repair), true);
+		assert.equal(D.wouldRepeat(D.parseCommand("uv run pytest", "/w"), repair, venv), true);
 		for (const c of ["env -i uv run pytest", "env -S 'uv run pytest'", "sudo -E uv run pytest", "env --ignore-environment uv run pytest"]) assert.equal(D.parseCommand(c, "/w"), null, c);
+	});
+});
+
+describe("a command_repair fact reads the inherited environment (PR #185 review)", () => {
+	it("lets a command run once the environment already carries the repair, like env_var does", () => {
+		const set = { detector: "command_repair", literal: "API_URL=… npm run build" }, unset = { detector: "command_repair", literal: "env -u VIRTUAL_ENV uv run pytest" };
+		const build = D.parseCommand("npm run build", "/repo");
+		assert.equal(D.wouldRepeat(build, set, { API_URL: "https://example.test" }), false);
+		assert.equal(D.wouldRepeat(build, set, {}), true);
+		assert.equal(D.wouldRepeat(D.parseCommand("API_URL=x npm run build", "/repo"), set, {}), false);
+		assert.equal(D.wouldRepeat(build, { detector: "env_var", literal: "npm run build needs API_URL" }, { API_URL: "https://example.test" }), false);
+		// An unset repair is already in place when the variable is absent.
+		assert.equal(D.wouldRepeat(D.parseCommand("uv run pytest", "/repo"), unset, {}), false);
+		assert.equal(D.wouldRepeat(D.parseCommand("uv run pytest", "/repo"), unset, venv), true);
+		// Without the inherited environment nothing is refused.
+		assert.equal(D.wouldRepeat(build, set), false);
+		assert.equal(D.wouldRepeat(D.parseCommand("uv run pytest", "/repo"), unset), false);
 	});
 });
 

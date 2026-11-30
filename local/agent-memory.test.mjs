@@ -2624,6 +2624,10 @@ describe("learning hooks (#176 to #179)", () => {
 		facts: async (b) => { seen.push(["facts", b]); return typeof facts === "function" ? facts(b) : facts; },
 		recall: async (b) => { seen.push(["recall", b]); return typeof recall === "function" ? recall(b) : recall; } });
 	const bash = (command, cwd, session = "s1") => hookJson({ hook_event_name: "PreToolUse", session_id: session, cwd, tool_name: "Bash", tool_input: { command } });
+	// The hook reads process.env: a virtualenv is active, so plain `uv run pytest` lacks the fact's `env -u VIRTUAL_ENV` repair.
+	let savedVenv;
+	beforeEach(() => { savedVenv = process.env.VIRTUAL_ENV; process.env.VIRTUAL_ENV = "/srv/app/.venv"; });
+	afterEach(() => { if (savedVenv === undefined) delete process.env.VIRTUAL_ENV; else process.env.VIRTUAL_ENV = savedVenv; });
 
 	it("prompt recall sends the prompt redacted before the cut, with the checkout and its key, and adds nothing when no rule routes it", async () => {
 		const { inject } = await import("./inject.mjs");
