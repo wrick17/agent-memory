@@ -598,6 +598,8 @@ export async function consolidate(range, messages, { runner, server, dir, repo, 
 		const tries = sub.size <= LIMITS.floor ? LIMITS.attempts : 1;
 		for (let i = 0; i < tries && !accepted; i++) {
 			const out = await runner.run(sub);
+			// #204: a run being stopped killed this call; the range stays pending for the next run.
+			if (stopping) return { status: "unavailable", reason: "stopping", parts: kept.concat(made) };
 			if (out.kind === "tool_event") return { status: "stuck", reason: "tool_event", parts: kept.concat(made) };
 			if (out.kind === "runtime_warning") return { status: "unavailable", reason: "runtime_warning", parts: kept.concat(made) };
 			if (out.kind !== "ok") { why = out.kind; continue; }
@@ -945,7 +947,7 @@ export function repoOf(cwd) {
  * One session: new range and heuristic digest when the source is found, then consolidation of every kept pending range
  * (whether or not the source can still be found), then acknowledgement, saved before any local copy is removed.
  */
-export async function processSession(t, { server, runner, now = Date.now() }) {
+export async function processSession(t, { server, runner, now = Date.now(), factsTurn = (step) => step() }) {
 	const file = statePath(t.client, t.session);
 	const st = readJson(file, { epoch: null, digested_to: 0, consolidated_to: 0, ranges: {}, pending_source_since: null });
 	const save = () => writePrivate(file, JSON.stringify(st));
@@ -1052,13 +1054,14 @@ export async function processSession(t, { server, runner, now = Date.now() }) {
 	}
 	// Repo facts (facts-client.mjs): this session's command digest, and its one report once the session has ended. It reads the transcript
 	// from its own cursor and never changes capture state; any failure leaves capture untouched and is retried on a later run.
-	if (src) {
+	// factsTurn (#204): a concurrent run takes this step in claim order, so a report is built after earlier sessions' replies settled.
+	if (src) await factsTurn(async () => {
 		try {
 			const config = loadConfig(), r = await (await import("./facts-client.mjs")).observeSession(t, src, repo, { server, ended: st.ended === true, config });
 			// Synthesis cadence (facts-synth.mjs, off unless facts.synthesis): count the completion marker now; a crash leaves it for the next run.
 			if (r?.completed) (await import("./facts-synth.mjs")).reconcileCompleted(config);
 		} catch { /* retried later */ }
-	}
+	});
 	const advance = () => advanceConsolidated(st);
 	const cleanup = (id) => {
 		fs.rmSync(path.join(pendingDir, `${safeName(id)}.txt`), { force: true });
@@ -1268,10 +1271,17 @@ function sweep(now, debounceMs) {
  * been handled. A trigger is claimed by an atomic rename before it is handled, so a trigger written meanwhile lands in a new
  * queue file and is handled after it.
  */
-async function drain({ server, runner, clock, sleep, debounceMs, trigger }, results) {
+async function drain({ server, runner, clock, sleep, debounceMs, trigger, concurrency = 1 }, results) {
 	const config = loadConfig();
 	server ??= httpServer(config);
 	runner ??= await confinedRunner(config).catch(() => null);
+	// #204: with several sessions in flight, the run's first model call goes alone, so an OAuth refresh it makes is saved
+	// before parallel calls read the shared login.
+	let first = null;
+	const capture = runner?.available && concurrency > 1
+		? { ...runner, run: (sub) => (first ? first.then(() => runner.run(sub), () => runner.run(sub)) : (first = runner.run(sub))) }
+		: runner?.available ? runner : null;
+	let factsChain = Promise.resolve();
 	const qdir = path.join(home(), "queue");
 	const handled = new Map(), ended = new Set();
 	// Set by every pass that handled a session: its new learning items give a profile whose queue was empty another lease, and
@@ -1286,19 +1296,27 @@ async function drain({ server, runner, clock, sleep, debounceMs, trigger }, resu
 			try { sweep(clock(), debounceMs); } catch { /* best effort: queued sessions are still handled */ }
 			for (const f of claimedStarts) fs.rmSync(path.join(claimDir(), f), { force: true });
 		}
-		for (const f of queued(qdir)) {
+		const handle = async (f) => {
 			const t = readJson(path.join(qdir, f), null);
-			if (!t || handled.get(f) === genOf(t)) continue;
+			if (!t || handled.get(f) === genOf(t)) return;
 			const due = Math.min(t.at + debounceMs, t.first_at + DEBOUNCE_MAX_MS), now = clock();
-			if (now < due) { results[f] = "debouncing"; wait = Math.min(wait, due - now); continue; }
+			if (now < due) { results[f] = "debouncing"; wait = Math.min(wait, due - now); return; }
 			const claimed = path.join(claimDir(), f);
-			try { fs.renameSync(path.join(qdir, f), claimed); } catch { continue; }
+			try { fs.renameSync(path.join(qdir, f), claimed); } catch { return; }
 			const ct = readJson(claimed, t);
 			handled.set(f, genOf(ct));
 			if (ct.event === "SessionEnd" && typeof ct.cwd === "string") ended.add(ct.cwd);
 			progressed = captured = factsDue = true;
+			// This session's turn at the fact-report step comes after every session claimed before it (factsTurn).
+			// Its slot opens only once every earlier slot has and this session has reported or ended, so an early return cannot let a later one pass.
+			const prev = factsChain;
+			let done;
+			const mine = new Promise((resolve) => { done = resolve; });
+			factsChain = prev.then(() => mine);
+			const factsTurn = async (step) => { await prev; try { return await step(); } finally { done(); } };
 			let r;
-			try { r = await processSession(ct, { server, runner: runner?.available ? runner : null, now: clock() }); } catch { r = { status: "error" }; }
+			try { r = await processSession(ct, { server, runner: capture, now: clock(), factsTurn }); } catch { r = { status: "error" }; }
+			done();
 			results[f] = r;
 			// A range stuck under the current rules fails the same way until its transcript grows (a new trigger or the sweep) or
 			// DIGEST_REV changes (the sweep), so its trigger settles; its pending text and range state stay for that retry.
@@ -1307,7 +1325,20 @@ async function drain({ server, runner, clock, sleep, debounceMs, trigger }, resu
 			// A backfilled session with no confirmed route is held (state route_hold) until the owner names its profile.
 			if (settled || r.status === "source_missing_settled" || r.status === "no_route") fs.rmSync(claimed, { force: true });
 			else unclaim(claimed, path.join(qdir, f));
-		}
+		};
+		// run --concurrency N (#204): up to N sessions in flight, each a different queue file. A failure stops new picks and is
+		// rethrown only after every in-flight session has settled, so nothing outlives the run's lock.
+		const files = queued(qdir);
+		let next = 0, failed = null;
+		const worker = async () => {
+			while (!failed && !stopping && next < files.length) {
+				const p = handle(files[next++]);
+				sessions.add(p);
+				try { await p; } catch (e) { failed ??= { e }; } finally { sessions.delete(p); }
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, worker));
+		if (failed) throw failed.e;
 		return { progressed, wait };
 	};
 	try {
@@ -1419,40 +1450,51 @@ export const hookEvents = (config = loadConfig(), client) => [...new Set(["Stop"
  * Each drain leases every batch profile again, whatever its previous lease in this run did, and keeps leasing a profile while
  * its leases settle items cleanly, so a run lives until learning is exhausted and no trigger is left.
  */
-export async function run({ server, runner, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), debounceMs = loadConfig().debounce_ms ?? DEBOUNCE_MS, trigger = "hook", retryRefused } = {}) {
+export async function run({ server, runner, clock = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), debounceMs = loadConfig().debounce_ms ?? DEBOUNCE_MS, trigger = "hook", retryRefused, concurrency = 1 } = {}) {
 	process.on("SIGTERM", stopRun).on("SIGINT", stopRun);
-	try { return await runLocked({ server, runner, clock, sleep, debounceMs, trigger, retryRefused }); } finally { process.off("SIGTERM", stopRun).off("SIGINT", stopRun); }
+	try { return await runLocked({ server, runner, clock, sleep, debounceMs, trigger, retryRefused, concurrency }); } finally { process.off("SIGTERM", stopRun).off("SIGINT", stopRun); }
 }
 
 /**
  * SIGTERM or SIGINT during run(): Node runs no finally on a signal, and a hook-started run is its own process group, so nothing
  * else stops its model children. Each child leads its own process group, so stopping the group also stops the native worker an
- * npm launcher starts. Stop every child's group, then remove the runners' temp dirs, drop this process's lock entry and exit
- * 128 + the signal number. Meanwhile `stopping` blocks new children and further lock takes.
+ * npm launcher starts. Stop every child's group, give in-flight sessions up to STOP_GRACE_MS to save `stopping` and return their
+ * claims, then remove the runners' temp dirs, drop this process's lock entry and exit 128 + the signal number. Meanwhile `stopping`
+ * blocks new children, new claims and further lock takes. A session still in flight at the deadline keeps its claim for the next run.
  */
 const STOP_GRACE_MS = 2000;
 let stopping = false;
 function stopRun(signal) {
 	if (stopping) return;
 	stopping = true;
-	Promise.all([...children].map((c) => stopGroup(c.pid))).then(() => {
-		for (const f of cleanups) f();
-		dropLock();
-		process.exit(128 + os.constants.signals[signal]);
-	});
+	Promise.all([...children].map((c) => stopGroup(c.pid)))
+		.then(() => Promise.race([Promise.allSettled([...sessions]), new Promise((r) => setTimeout(r, STOP_GRACE_MS))]))
+		.then(() => {
+			for (const f of cleanups) f();
+			dropLock();
+			process.exit(128 + os.constants.signals[signal]);
+		});
 }
 
 const signalGroup = (pgid, sig) => { try { process.kill(-pgid, sig); } catch { /* the group is gone */ } };
 const groupGone = (pgid) => { try { process.kill(-pgid, 0); return false; } catch (e) { return e.code === "ESRCH"; } };
-/** SIGTERM process group `pgid`, then SIGKILL it when any member is left after STOP_GRACE_MS. Resolves once it is gone or killed. */
+/**
+ * SIGTERM process group `pgid`, then SIGKILL it when any member is left after STOP_GRACE_MS. Resolves once it is gone, or
+ * STOP_GRACE_MS after the SIGKILL if a member still shows (an unreaped zombie).
+ */
 function stopGroup(pgid) {
 	if (!(pgid > 0) || groupGone(pgid)) return Promise.resolve();
 	signalGroup(pgid, "SIGTERM");
 	const deadline = Date.now() + STOP_GRACE_MS;
+	let killed = false;
 	return new Promise((resolve) => {
 		const poll = () => {
 			if (groupGone(pgid)) return resolve();
-			if (Date.now() >= deadline) { signalGroup(pgid, "SIGKILL"); return resolve(); }
+			if (Date.now() >= deadline + (killed ? STOP_GRACE_MS : 0)) {
+				if (killed) return resolve();
+				killed = true;
+				signalGroup(pgid, "SIGKILL");
+			}
 			setTimeout(poll, 50);
 		};
 		poll();
@@ -1506,7 +1548,7 @@ async function stopOrphanGroups(dir) {
 	}
 }
 
-async function runLocked({ server, runner, clock, sleep, debounceMs, trigger, retryRefused }) {
+async function runLocked({ server, runner, clock, sleep, debounceMs, trigger, retryRefused, concurrency }) {
 	const results = {};
 	let last = null, idle = null;
 	while (!stopping && takeLock()) {
@@ -1531,8 +1573,9 @@ async function runLocked({ server, runner, clock, sleep, debounceMs, trigger, re
 					idle = { status: "idle", trigger, results: { status: await sendStatus(config, server, clock()) } };
 				}
 			}
-			if (!idle) last = await drain({ server, runner, clock, sleep, debounceMs, trigger }, results);
-		} finally { dropLock(); }
+			if (!idle) last = await drain({ server, runner, clock, sleep, debounceMs, trigger, concurrency }, results);
+		// While stopping, stopRun drops the lock once every child group is gone (#204).
+		} finally { if (!stopping) dropLock(); }
 		// A trigger written after the last scan (or during the idle report) saw the lock and started no run of its own: take the lock back for it.
 		const qdir = path.join(home(), "queue");
 		if (!starts(qdir).length && !queued(qdir).some((f) => { const t = readJson(path.join(qdir, f), null); return t && last?.handled.get(f) !== genOf(t); })) break;
@@ -1546,7 +1589,8 @@ async function runLocked({ server, runner, clock, sleep, debounceMs, trigger, re
 // ---------- confined runtime (section 12) ----------
 
 // The live model children and the temp-dir cleanups of this process's runners, for stopRun().
-const children = new Set(), cleanups = new Set();
+// sessions: the queue triggers a drain is handling, which stopRun lets settle before it drops the lock.
+const children = new Set(), cleanups = new Set(), sessions = new Set();
 
 /**
  * Tracks a model child that leads its own process group, and records the group and its leader's start time in `groupDir` (its
@@ -2145,7 +2189,7 @@ export function install({ server = "https://memory.wrick17.com", platform = proc
 
 // ---------- CLI ----------
 
-export const USAGE = "usage: agent-memory hook <claude-code|codex> | run [--scheduled] | run --retry-refused [--dry-run] | install | eval --cases FILE --profile P [--channels lexical|vector|hybrid] [--k N] [--out FILE] [--write-baseline FILE] | eval export-candidates --profile P --out FILE | replay [--list] [--session ID] [--port N]"
+export const USAGE = "usage: agent-memory hook <claude-code|codex> | run [--scheduled] [--concurrency N|--concurrency=N] | run --retry-refused [--dry-run] | install | eval --cases FILE --profile P [--channels lexical|vector|hybrid] [--k N] [--out FILE] [--write-baseline FILE] | eval export-candidates --profile P --out FILE | replay [--list] [--session ID] [--port N]"
 	+ " | backfill [--client claude-code|codex] [--since 30d] | backfill --dry-run|--stage|--verify | link-projects [--dry-run] [--limit N] [--confirm-backup] | doctor | status [--json] | corpus-upload (--db FILE … | --git CHECKOUT[,…] …): run `agent-memory <command> --help` for its options\n";
 
 /** v2 commands: each module's main(argv, prog) resolves to the exit code. replay keeps its own branch below. */
@@ -2294,8 +2338,12 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
 		// #178: the detached upload a prompt hook starts; the job token stays in this process and is never logged.
 		import("./corrections.mjs").then((m) => m.sendPending({ config: loadConfig() })).then(() => process.exit(0), () => process.exit(0));
 	} else if (cmd === "run") {
-		const trigger = process.argv.slice(3).includes("--scheduled") ? "scheduled" : "hook";
-		run({ trigger }).then((r) => { writePrivate(path.join(home(), "last-run.json"), JSON.stringify({ at: new Date().toISOString(), status: r.status, runtime: r.runtime ?? null, ...(trigger === "scheduled" ? { trigger } : {}) })); }, () => process.exit(1));
+		const args = process.argv.slice(3), trigger = args.includes("--scheduled") ? "scheduled" : "hook";
+		// #204: sessions in flight at once, 1-8; hook-started runs pass no flag and keep 1.
+		const flags = args.flatMap((a, i) => (a === "--concurrency" ? [args[i + 1]] : a.startsWith("--concurrency=") ? [a.slice(14)] : []));
+		const concurrency = !flags.length ? 1 : flags.length === 1 && /^[1-8]$/.test(flags[0] ?? "") ? Number(flags[0]) : 0;
+		if (!concurrency) { process.stderr.write(USAGE); process.exit(2); }
+		run({ trigger, concurrency }).then((r) => { writePrivate(path.join(home(), "last-run.json"), JSON.stringify({ at: new Date().toISOString(), status: r.status, runtime: r.runtime ?? null, ...(trigger === "scheduled" ? { trigger } : {}) })); }, () => process.exit(1));
 	} else if (cmd === "install") {
 		const r = install();
 		const job = r.launchd ? `Daily batch job written to ${r.launchd.plist} (not loaded). To load it, run:\n${r.launchd.load}\n` : "";

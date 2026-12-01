@@ -1011,6 +1011,78 @@ describe("review regressions", () => {
 		assert.deepEqual(fs.readdirSync(queueDir()), []);
 	});
 
+	it("#204: run --concurrency 3 runs the first model call alone, then several at once, and settles each session as a sequential run does", async () => {
+		const files = ["a", "b", "c"].map((x) => { const f = transcript(`conc-${x}`, [claudeLine("user", `Use timeout ${x}.`)]); enqueue(`sess-conc-${x}`, f, "SessionEnd"); return f; });
+		const base = keepAllRunner();
+		let inflight = 0, peak = 0;
+		const log = [];
+		const runner = { available: true, async run(sub) { log.push("start"); peak = Math.max(peak, ++inflight); await new Promise((r) => setTimeout(r, 30)); inflight--; log.push("end"); return base.run(sub); } };
+		const server = fakeServer();
+		const r = await am.run({ server, runner, debounceMs: 0, concurrency: 3 });
+		assert.equal(r.status, "ran");
+		// The first call (which may refresh the shared Codex login) ends before any other starts; the other two overlap.
+		assert.deepEqual(log.slice(0, 2), ["start", "end"]);
+		assert.equal(peak, 2);
+		const done = Object.values(r.results).filter((x) => x?.status === "done");
+		assert.deepEqual(done.map((x) => x.consolidated_to).sort(), files.map((f) => fs.statSync(f).size).sort());
+		assert.equal(server.manifests.size, 3);
+		assert.deepEqual(fs.readdirSync(queueDir()), []);
+		assert.deepEqual(fs.readdirSync(path.join(am.home(), "claimed")), []);
+	});
+
+	// The first model call starts a tracked child and signals the run; any later call answers as a refused spawn does. A child
+	// that ignores SIGTERM is SIGKILLed after STOP_GRACE_MS, and the run must still wait for it to be gone and for the session to settle.
+	for (const [what, cmd, args] of [["exits on SIGTERM", "/bin/sleep", ["5"]], ["ignores SIGTERM until SIGKILL", "/bin/sh", ["-c", "trap '' TERM; sleep 5"]]]) {
+		it(`#204: SIGTERM during a concurrent run, with a model child that ${what}, leaves the range pending, its trigger queued and the lock free`, async () => {
+			const f = transcript("stop", [claudeLine("user", "Use the other timeout.")]);
+			enqueue("sess-stop", f);
+			const k = spawn(process.execPath, ["--input-type=module", "-e", `
+				const am = await import(${JSON.stringify(new URL("./agent-memory.mjs", import.meta.url).href)});
+				const server = { ingest: async (b) => [...b.digests, ...b.manifests].map(() => ({ status: "stored" })), state: async () => ({}) };
+				let calls = 0;
+				const runner = { available: true, async run() {
+					if (calls++) return { kind: "runtime_error" };
+					const p = am.spawnAsync(${JSON.stringify(cmd)}, ${JSON.stringify(args)});
+					// After the child's shell has set its trap.
+					setTimeout(() => process.kill(process.pid, "SIGTERM"), 200);
+					await p;
+					return { kind: "runtime_error" };
+				} };
+				await am.run({ server, runner, debounceMs: 0, concurrency: 2 });`], { env: { ...process.env, AGENT_MEMORY_HOME: am.home() }, stdio: ["ignore", "ignore", "inherit"] });
+			const [code] = await once(k, "exit");
+			assert.equal(code, 143);
+			const st = JSON.parse(fs.readFileSync(am.statePath("claude-code", "sess-stop"), "utf8"));
+			assert.deepEqual(Object.values(st.ranges).map((r) => [r.status, r.reason]), [["pending", "stopping"]]);
+			assert.deepEqual(fs.readdirSync(queueDir()), ["claude-code-sess-stop.json"]);
+			assert.deepEqual(fs.readdirSync(path.join(am.home(), "claimed")), []);
+			assert.ok(am.takeLock(), "the stopped run released its lock");
+			am.dropLock();
+		});
+	}
+
+	it("#204: a model call that keeps failing at runtime ends its range stuck after its attempts and halving, as a sequential run does", async () => {
+		const f = transcript("rt-fail", [claudeLine("user", "Use the other timeout.")]);
+		const runner = fixedRunner({ kind: "runtime_error" });
+		const r = await am.processSession(trigger("claude-code", "sess-rt-fail", f), { server: fakeServer(), runner });
+		const range = Object.values(JSON.parse(fs.readFileSync(am.statePath("claude-code", "sess-rt-fail"), "utf8")).ranges)[0];
+		assert.deepEqual([Object.values(r.outcomes)[0], range.status, range.reason, runner.calls], ["stuck", "stuck", "runtime_error", 3]);
+	});
+
+	it("#204: a concurrent run builds each session's fact report in claim order, even when a session between returns before its fact step", async () => {
+		const files = Object.fromEntries(["fa", "fb", "fc"].map((x) => [x, transcript(x, [claudeLine("user", `Use timeout ${x}.`)])]));
+		for (const [x, f] of Object.entries(files)) enqueue(`sess-${x}`, f, "SessionEnd");
+		const order = fs.readdirSync(queueDir()).map((q) => /sess-(f[abc])/.exec(q)[1]);
+		// The second claimed session has no source, so it returns before its fact step.
+		fs.rmSync(files[order[1]]);
+		const server = fakeServer(), ingest = server.ingest;
+		let slowed = false;
+		// The first claimed session reaches its fact step last unless the run keeps claim order.
+		server.ingest = async (b) => { if (b.session.id === `sess-${order[0]}` && !slowed) { slowed = true; await new Promise((r) => setTimeout(r, 80)); } return ingest(b); };
+		await am.run({ server, runner: keepAllRunner(), debounceMs: 0, concurrency: 3 });
+		const seq = (x) => JSON.parse(fs.readFileSync(path.join(am.home(), "facts", "sessions", `claude-code-sess-${x}.json`), "utf8")).order.seq;
+		assert.ok(seq(order[0]) < seq(order[2]), JSON.stringify({ order, first: seq(order[0]), third: seq(order[2]) }));
+	});
+
 	// L4 workers are child processes on the test home that call takeLock once and stay alive. A worker given `pause` stops
 	// before it removes any lock path (not its own temporary one) until release-<pause> exists, as in the review's repro.
 	const amUrl = new URL("./agent-memory.mjs", import.meta.url).href;
