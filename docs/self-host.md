@@ -352,6 +352,8 @@ Then run the same three commands on a schedule:
 agent-memory backfill --stage --claude-home ~/.claude; agent-memory run; agent-memory backfill --verify
 ```
 
+To catch up faster, `agent-memory run --concurrency N` (or `--concurrency=N`) consolidates up to N queued sessions at once (1 to 8, default 1), each with its own model call. Runs that hooks start handle one session at a time.
+
 A stage that is still in progress queues nothing, so a repeated run is safe. After an anomaly, `--stage` and `--verify` exit 1 and the backfill stops advancing until you act. When nothing is left to queue, `--stage` says so.
 
 ### Retrying refused captures
