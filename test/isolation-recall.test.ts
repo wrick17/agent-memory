@@ -248,6 +248,11 @@ describe("recall channels and the vector fallback", () => {
 			why: "Three call sites each retried", content: "The SEQ-1234 refresh loop came from per-call retries in web.", evidence: [{ kind: "ticket", ref: "jira:SEQ-1234" }], profile: "test" });
 		const lexical = await call<{ results: { memory_id: string; matched_by: string[] }[]; lexical_only: boolean }>(c, "recall_memories", { keyword: "SEQ-1234", profile: "test" });
 		expect(lexical.results[0]).toMatchObject({ memory_id: saved.memory_id });
+		expect(lexical).not.toHaveProperty("notice");
+		// No profile, rule or device default: only me is read, and the reply says so instead of looking empty.
+		const bare = await call<{ read_set: string[]; results: unknown[]; notice?: string }>(c, "recall_memories", { keyword: "SEQ-1234" });
+		expect(bare.read_set).toEqual(["me"]);
+		expect(bare.notice).toMatch(/only me was searched.*test/);
 		expect(lexical.results[0]!.matched_by).toEqual(expect.arrayContaining(["fulltext", "literal"]));
 		const exact = await call<{ results: { memory_id: string; matched_by: string[] }[] }>(c, "recall_memories", { keyword: "token refresh client", profile: "test" });
 		expect(exact.results[0]!.matched_by).toContain("exact");
