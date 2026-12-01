@@ -419,7 +419,10 @@ export async function recall(c: ToolContext, a: RecallInput, opts: RecallOptions
 	const limit = a.limit ?? 15;
 	const type = a.type ?? "all";
 	const common = { type, ...(a.kinds ? { kinds: a.kinds } : {}), ...(a.scope !== undefined ? { scope: a.scope } : {}), includeHistory: a.include_history === true, ...(a.as_of ? { asOf: a.as_of } : {}) };
-	const envelope = { read_set: names, query: keyword, type, scope: a.scope ?? null, limit, token_budget: a.token_budget ?? null, as_of: a.as_of ?? null };
+	// No profile, rule or device default fell back to me: say so, or a search of the wrong profile looks like "nothing stored".
+	const others = rs.value.routedBy === "default:me" ? c.account.known.filter((p) => p !== "me" && mayUse(c.caller, p)) : [];
+	const envelope = { read_set: names, query: keyword, type, scope: a.scope ?? null, limit, token_budget: a.token_budget ?? null, as_of: a.as_of ?? null,
+		...(others.length ? { notice: `No profile was passed and no routing rule or device default matched, so only me was searched. Pass profile (${others.join(", ")}) to search the others.` } : {}) };
 	if (!keyword) return inventory(c, a, names, refs, limit, common, envelope);
 
 	// Each profile starts its lexical channels at once and gets semantic results only within one shared deadline. Vectors hold

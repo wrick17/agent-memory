@@ -7,7 +7,7 @@ It runs on your own Cloudflare account, with sign-in through your own Clerk appl
 ## What it does
 
 - **One memory for all your agents.** Claude Code and Codex connect over MCP. Desktop clients sign in through Clerk; headless machines use a revocable device token.
-- **Separate profiles.** `work`, `personal` and `me` never share a database. The agent picks the profile; storage never guesses from the content. Recall reads the chosen profile plus `me`.
+- **Separate profiles.** `work`, `personal` and `me` never share a database. The agent picks the profile; storage never guesses from the content. Recall reads the chosen profile plus `me`. Without a profile, a routing rule or the device default picks it (an OAuth machine names its device with an `X-Agent-Memory-Device` header in its MCP config); otherwise recall reads only `me` and its reply carries a `notice` naming the profiles to pass.
 - **Linked knowledge.** Decisions carry their reasons and evidence, and records link to projects, people and work items. Agents can ask why something was decided, follow a path between records or read a timeline.
 - **Search that works without AI.** Recall uses exact names and full-text search. Semantic search with Workers AI is optional.
 - **Learning from every session.** The local client turns each finished session into a short redacted digest, with Claude Code sub-agents captured as their own sessions. A batch on each capture run reads the digests and records lessons, decisions and preferences. Full transcripts never leave your machine.
