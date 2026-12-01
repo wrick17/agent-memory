@@ -615,8 +615,7 @@ export async function consolidate(range, messages, { runner, server, dir, repo, 
 		}
 		if (accepted) { made.push(keep(partsDir, `${sub.start}-${sub.end}`, accepted)); continue; }
 		const halves = halve(sub);
-		// #204: a runtime failure (an auth refresh another child raced, an outage) is not this text's fault: pending, not stuck.
-		if (!halves) return { status: why === "runtime_error" ? "unavailable" : "stuck", reason: why, parts: kept.concat(made) };
+		if (!halves) return { status: "stuck", reason: why, parts: kept.concat(made) };
 		work.unshift(...halves);
 	}
 	return { status: "ready", parts: kept.concat(made).sort((x, y) => Number(x.part_id.split("-")[0]) - Number(y.part_id.split("-")[0])) };
@@ -1309,9 +1308,11 @@ async function drain({ server, runner, clock, sleep, debounceMs, trigger, concur
 			if (ct.event === "SessionEnd" && typeof ct.cwd === "string") ended.add(ct.cwd);
 			progressed = captured = factsDue = true;
 			// This session's turn at the fact-report step comes after every session claimed before it (factsTurn).
+			// Its slot opens only once every earlier slot has and this session has reported or ended, so an early return cannot let a later one pass.
 			const prev = factsChain;
 			let done;
-			factsChain = new Promise((resolve) => { done = resolve; });
+			const mine = new Promise((resolve) => { done = resolve; });
+			factsChain = prev.then(() => mine);
 			const factsTurn = async (step) => { await prev; try { return await step(); } finally { done(); } };
 			let r;
 			try { r = await processSession(ct, { server, runner: capture, now: clock(), factsTurn }); } catch { r = { status: "error" }; }
@@ -1329,7 +1330,13 @@ async function drain({ server, runner, clock, sleep, debounceMs, trigger, concur
 		// rethrown only after every in-flight session has settled, so nothing outlives the run's lock.
 		const files = queued(qdir);
 		let next = 0, failed = null;
-		const worker = async () => { while (!failed && !stopping && next < files.length) { try { await handle(files[next++]); } catch (e) { failed ??= { e }; } } };
+		const worker = async () => {
+			while (!failed && !stopping && next < files.length) {
+				const p = handle(files[next++]);
+				sessions.add(p);
+				try { await p; } catch (e) { failed ??= { e }; } finally { sessions.delete(p); }
+			}
+		};
 		await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, worker));
 		if (failed) throw failed.e;
 		return { progressed, wait };
@@ -1451,32 +1458,43 @@ export async function run({ server, runner, clock = Date.now, sleep = (ms) => ne
 /**
  * SIGTERM or SIGINT during run(): Node runs no finally on a signal, and a hook-started run is its own process group, so nothing
  * else stops its model children. Each child leads its own process group, so stopping the group also stops the native worker an
- * npm launcher starts. Stop every child's group, then remove the runners' temp dirs, drop this process's lock entry and exit
- * 128 + the signal number. Meanwhile `stopping` blocks new children and further lock takes.
+ * npm launcher starts. Stop every child's group, give in-flight sessions up to STOP_GRACE_MS to save `stopping` and return their
+ * claims, then remove the runners' temp dirs, drop this process's lock entry and exit 128 + the signal number. Meanwhile `stopping`
+ * blocks new children, new claims and further lock takes. A session still in flight at the deadline keeps its claim for the next run.
  */
 const STOP_GRACE_MS = 2000;
 let stopping = false;
 function stopRun(signal) {
 	if (stopping) return;
 	stopping = true;
-	Promise.all([...children].map((c) => stopGroup(c.pid))).then(() => {
-		for (const f of cleanups) f();
-		dropLock();
-		process.exit(128 + os.constants.signals[signal]);
-	});
+	Promise.all([...children].map((c) => stopGroup(c.pid)))
+		.then(() => Promise.race([Promise.allSettled([...sessions]), new Promise((r) => setTimeout(r, STOP_GRACE_MS))]))
+		.then(() => {
+			for (const f of cleanups) f();
+			dropLock();
+			process.exit(128 + os.constants.signals[signal]);
+		});
 }
 
 const signalGroup = (pgid, sig) => { try { process.kill(-pgid, sig); } catch { /* the group is gone */ } };
 const groupGone = (pgid) => { try { process.kill(-pgid, 0); return false; } catch (e) { return e.code === "ESRCH"; } };
-/** SIGTERM process group `pgid`, then SIGKILL it when any member is left after STOP_GRACE_MS. Resolves once it is gone or killed. */
+/**
+ * SIGTERM process group `pgid`, then SIGKILL it when any member is left after STOP_GRACE_MS. Resolves once it is gone, or
+ * STOP_GRACE_MS after the SIGKILL if a member still shows (an unreaped zombie).
+ */
 function stopGroup(pgid) {
 	if (!(pgid > 0) || groupGone(pgid)) return Promise.resolve();
 	signalGroup(pgid, "SIGTERM");
 	const deadline = Date.now() + STOP_GRACE_MS;
+	let killed = false;
 	return new Promise((resolve) => {
 		const poll = () => {
 			if (groupGone(pgid)) return resolve();
-			if (Date.now() >= deadline) { signalGroup(pgid, "SIGKILL"); return resolve(); }
+			if (Date.now() >= deadline + (killed ? STOP_GRACE_MS : 0)) {
+				if (killed) return resolve();
+				killed = true;
+				signalGroup(pgid, "SIGKILL");
+			}
 			setTimeout(poll, 50);
 		};
 		poll();
@@ -1571,7 +1589,8 @@ async function runLocked({ server, runner, clock, sleep, debounceMs, trigger, re
 // ---------- confined runtime (section 12) ----------
 
 // The live model children and the temp-dir cleanups of this process's runners, for stopRun().
-const children = new Set(), cleanups = new Set();
+// sessions: the queue triggers a drain is handling, which stopRun lets settle before it drops the lock.
+const children = new Set(), cleanups = new Set(), sessions = new Set();
 
 /**
  * Tracks a model child that leads its own process group, and records the group and its leader's start time in `groupDir` (its
