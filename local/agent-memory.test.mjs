@@ -1353,6 +1353,39 @@ describe("recovery and install", () => {
 		assert.deepEqual(fs.readdirSync(outside), []);
 	});
 
+	it("installs the portable release outside the checkout and updates the runtime without losing config, tokens or state", () => {
+		const cwd = fs.mkdtempSync(path.join(tmp, "release-")), home = am.home();
+		const env = { HOME: cwd, AGENT_MEMORY_HOME: home, TMPDIR: cwd, PATH: path.join(home, "bin") };
+		const run = (...args) => childProcess.execFileSync(process.execPath, args, { cwd, env, encoding: "utf8" });
+		const name = "agent-memory-install.mjs", asset = path.join(cwd, name);
+		run(path.join(import.meta.dirname, "release.mjs"), "v1.2.3", cwd);
+		assert.equal(fs.readFileSync(`${asset}.sha256`, "utf8"), `${sha(fs.readFileSync(asset))}  ${name}\n`);
+		assert.equal(run(asset, "--version"), "v1.2.3\n");
+
+		const output = run(asset, "install"), bin = path.join(home, "bin", "agent-memory"), node = path.join(home, "bin", "node");
+		for (const client of ["claude-code", "codex"]) assert.ok(output.includes(`${node} ${bin} hook ${client}`));
+		assert.equal(fs.readlinkSync(node), fs.realpathSync(process.execPath));
+		assert.equal(fs.readlinkSync(bin), "agent-memory.mjs");
+		assert.equal(am.loadConfig().token_file, path.join(home, "job-token"));
+		childProcess.execFileSync(node, [bin, "status", "--json"], { cwd, env });
+
+		const kept = [
+			[path.join(home, "config.json"), JSON.stringify({ inject: { enabled: true } })],
+			[path.join(home, "job-token"), "fake-job"],
+			[path.join(home, "read-token"), "fake-read"],
+			[am.statePath("codex", "session"), '{"offset":42}'],
+		];
+		for (const [file, data] of kept) am.writePrivate(file, data);
+		am.writePrivate(`${bin}.mjs`, "stale runtime");
+		const updated = run(asset);
+		for (const [file, data] of kept) assert.equal(fs.readFileSync(file, "utf8"), data);
+		for (const file of am.CLIENT_FILES) {
+			const installed = path.join(home, file.replace(/^local\//, "bin/"));
+			assert.deepEqual(fs.readFileSync(installed), fs.readFileSync(new URL(`../${file}`, import.meta.url)));
+		}
+		assert.equal(updated, run(path.join(import.meta.dirname, "agent-memory.mjs"), "install"));
+	});
+
 	it("runs corpus-upload from the installed command alone, through the corpus CLI's arguments and uploader to a local fake server", async () => {
 		const { DatabaseSync } = await import("node:sqlite"), http = await import("node:http");
 		const { bin } = am.install({ platform: "linux" });

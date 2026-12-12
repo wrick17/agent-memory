@@ -111,6 +111,71 @@ codex mcp login memory
 
 For a machine without a browser, see [headless machines](docs/self-host.md#headless-machines). Codex runs the capture hooks only after you trust them once in Codex; `agent-memory doctor` reports `codex_hook_trust` until then.
 
+## Install or update the client
+
+The `agent-memory` client runs the hooks and the batch on each machine. It needs Node 24 or newer, and no clone. This command installs or updates it from the latest release:
+
+<details>
+<summary>Install or update the client</summary>
+
+```sh
+node --input-type=module -e '
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const name = "agent-memory-install.mjs";
+const hosts = ["github.com", "release-assets.githubusercontent.com"];
+async function get(file) {
+  let url = new URL(`https://github.com/wrick17/agent-memory/releases/latest/download/${file}`);
+  for (let hop = 0; hop < 5; hop++) {
+    if (url.protocol !== "https:" || !hosts.includes(url.host)) throw new Error(`refusing ${url.origin}`);
+    const res = await fetch(url, { redirect: "manual" });
+    if (res.status < 300 || res.status > 399) {
+      if (!res.ok) throw new Error(`${file}: HTTP ${res.status}`);
+      return Buffer.from(await res.arrayBuffer());
+    }
+    url = new URL(res.headers.get("location"), url);
+  }
+  throw new Error("too many redirects");
+}
+try {
+  const asset = await get(name);
+  const expected = `${createHash("sha256").update(asset).digest("hex")}  ${name}\n`;
+  if ((await get(`${name}.sha256`)).toString() !== expected) throw new Error("checksum mismatch");
+  const dir = mkdtempSync(join(tmpdir(), "agent-memory-"));
+  try {
+    writeFileSync(join(dir, name), asset, { mode: 0o600 });
+    process.exitCode = spawnSync(process.execPath, [join(dir, name), "install"], { stdio: "inherit" }).status ?? 1;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+} catch (error) {
+  console.error(`agent-memory: ${error.message}; nothing installed`);
+  process.exitCode = 1;
+}
+'
+```
+
+</details>
+
+- It downloads over HTTPS from `github.com` and `release-assets.githubusercontent.com` only, and refuses any redirect elsewhere.
+- It runs the installer only when `agent-memory-install.mjs.sha256` is exactly one line: the file's SHA-256, two spaces, `agent-memory-install.mjs`. Anything else stops it.
+- It writes the file to a private temporary folder and deletes the folder afterwards.
+
+The release is one portable file because the client needs only Node. `install` writes `config.json` only on the first run, so updates keep your config, tokens and local state. A new config points at `https://memory.wrick17.com`; set `server` to your deployment. `install` prints the Claude Code and Codex hooks to add. On macOS it also writes the daily batch job's plist and prints the `launchctl bootstrap` command. It never edits client settings or loads the job.
+
+### Cut a release
+
+Tag a `master` commit only after its CI passed. The release workflow refuses tags that aren't `vX.Y.Z` on `master`, test-installs the asset, then publishes it.
+
+```sh
+git switch master && git pull --ff-only
+gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)" --json conclusion --jq '.[0].conclusion'   # must print success
+git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z
+```
+
 ## Privacy
 
 - Automatic capture uploads only short, redacted digests, never the full transcript. A digest can contain short excerpts. What an agent saves on purpose is stored as written.
