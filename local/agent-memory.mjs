@@ -2133,6 +2133,9 @@ const FACTS_LOCAL = ["facts.mjs", "facts-detect.mjs", "facts-client.mjs", "facts
 // Every v2 module copied beside the CLI, with inject.mjs for UserPromptSubmit and loop-guard.mjs for the tool-result hooks. They
 // import only ./agent-memory.mjs and each other.
 export const V2_LOCAL = [...LO_LOCAL, "inject.mjs", "loop-guard.mjs", "pre-tool.mjs", "corrections.mjs", ...FACTS_LOCAL, ...EVAL_LOCAL];
+// Every source file install reads, by repo path: the release asset (release.mjs) embeds exactly these.
+export const CLIENT_FILES = ["agent-memory.mjs", "batch.mjs", ...CORPUS_LOCAL, ...REPLAY_LOCAL, ...V2_LOCAL].map((f) => `local/${f}`)
+	.concat(CORPUS_DOMAIN.map((f) => `src/domain/${f}`));
 
 export function install({ server = "https://memory.wrick17.com", platform = process.platform } = {}) {
 	const bin = path.join(home(), "bin", "agent-memory");
